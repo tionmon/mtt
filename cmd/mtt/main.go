@@ -268,6 +268,9 @@ func runServe(args []string) {
 				if n, err := trashSvc.Purge(false); err == nil && n > 0 {
 					store.AddEventLog("trash", "info", fmt.Sprintf("auto-purged %d expired trash records", n), nil)
 				}
+				if pruned, err := store.PruneEventLogs(5000); err == nil && pruned > 0 {
+					store.AddEventLog("db", "info", fmt.Sprintf("pruned %d old event log rows", pruned), nil)
+				}
 			}
 		}
 	}()

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { KeyRound, Plus, Save, Send, TestTube2, Trash2, Users } from 'lucide-react'
+import { Copy, Film, KeyRound, Plus, Save, Send, TestTube2, Trash2, Users } from 'lucide-react'
 import { api, NotifyChannel, RuntimeSettings } from '../api'
 import { Badge, Btn, Card, Field, Input, Select } from '../components/UI'
 
@@ -81,11 +81,20 @@ export function SettingsView({
 
   const enrichStills = async () => {
     try {
-      onToast('正在扫描 Emby 缺剧照影片并注入高清剧照...')
-      const res = await api('/api/v1/mediaserver/enrich', { method: 'POST', body: JSON.stringify({ max_stills: 8, limit: 50, force: false }) })
+      onToast('正在并发扫描 Emby 缺剧照影片并注入高清剧照...')
+      const res = await api('/api/v1/mediaserver/enrich', { method: 'POST', body: JSON.stringify({ max_stills: 8, limit: 100, force: false }) })
       onToast(`Emby 剧照注入完成：检查 ${res.checked} 部 · 补全 ${res.enriched} 部 (共上传 ${res.stills_uploaded} 张剧照)`)
     } catch (e: any) {
       onToast('补全剧照失败: ' + e.message)
+    }
+  }
+
+  const generateTrailers = async () => {
+    try {
+      const res = await api('/api/v1/mediaserver/trailers/generate', { method: 'POST' })
+      onToast(res.triggered ? '已触发 Emby Generate Trailers 并自动扫库！' : '未找到 Generate Trailers 计划任务')
+    } catch (e: any) {
+      onToast('触发预告片任务失败: ' + e.message)
     }
   }
 
@@ -265,6 +274,7 @@ export function SettingsView({
               <div className="flex flex-wrap gap-2">
                 <Btn size="sm" onClick={testMS}><TestTube2 className="w-3.5 h-3.5" /> 测试连接</Btn>
                 <Btn size="sm" variant="primary" onClick={enrichStills}>补全 Emby 剧照</Btn>
+                <Btn size="sm" onClick={generateTrailers}><Film className="w-3.5 h-3.5" /> 生成预告片 + 扫库</Btn>
                 <Btn size="sm" onClick={syncActors}><Users className="w-3.5 h-3.5" /> 补全缺失演员头像</Btn>
               </div>
             </div>
@@ -283,6 +293,24 @@ export function SettingsView({
             <label className="flex items-center gap-2 text-xs">
               <input type="checkbox" checked={cfg.media_server_auto_actor_sync} onChange={(e) => setCfg({ ...cfg, media_server_auto_actor_sync: e.target.checked })} /> 收到 Emby/Jellyfin library.new Webhook 时自动补全缺失演员头像
             </label>
+            <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-3 flex items-center justify-between gap-2 text-xs">
+              <div className="min-w-0">
+                <div className="text-zinc-500 mb-0.5">Emby Webhook 回调地址（事件选 library.new，自动补剧照 + 生成预告片）：</div>
+                <div className="font-mono truncate text-zinc-800 dark:text-zinc-200">
+                  {`${(cfg.public_base_url || window.location.origin).replace(/\/$/, '')}/api/v1/webhooks/mediaserver?api_key=${apiKey || '<API_KEY>'}`}
+                </div>
+              </div>
+              <Btn
+                size="sm"
+                onClick={() => {
+                  const u = `${(cfg.public_base_url || window.location.origin).replace(/\/$/, '')}/api/v1/webhooks/mediaserver?api_key=${apiKey || ''}`
+                  navigator.clipboard?.writeText(u)
+                  onToast('Webhook 地址已复制')
+                }}
+              >
+                <Copy className="w-3.5 h-3.5" /> 复制
+              </Btn>
+            </div>
           </div>
 
           <div className="pt-4 border-t border-zinc-200 dark:border-zinc-800 space-y-3">

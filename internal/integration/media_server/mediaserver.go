@@ -42,12 +42,24 @@ type EnrichResult struct {
 	Failures       []string `json:"failures,omitempty"`
 }
 
+type LibrarySummary struct {
+	Connected         bool   `json:"connected"`
+	ServerName        string `json:"server_name,omitempty"`
+	Version           string `json:"version,omitempty"`
+	TotalMovies       int    `json:"total_movies"`
+	WithStillsCount   int    `json:"with_stills_count"`
+	WithTrailerCount  int    `json:"with_trailer_count"`
+	WithMetaTubeCount int    `json:"with_metatube_count"`
+	Error             string `json:"error,omitempty"`
+}
+
 type embyMovieItem struct {
 	ID                string            `json:"Id"`
 	Name              string            `json:"Name"`
 	Path              string            `json:"Path"`
 	ProviderIds       map[string]string `json:"ProviderIds"`
 	BackdropImageTags []string          `json:"BackdropImageTags"`
+	LocalTrailerCount int               `json:"LocalTrailerCount"`
 }
 
 type Service struct {
@@ -62,6 +74,17 @@ type Service struct {
 	recentItems  map[string]time.Time
 	trailerMu    sync.Mutex
 	stopped      bool
+
+	// Reusable pooled HTTP clients (avoid recreating TCP/TLS pools per movie)
+	hcMu       sync.Mutex
+	embyHC     *http.Client
+	imgHC      *http.Client
+	imgHCProxy string
+
+	// Cached Emby library summary (30s TTL)
+	summaryMu    sync.Mutex
+	summaryCache *LibrarySummary
+	summaryAt    time.Time
 }
 
 func NewService(mt *metatube.Client, getSettings func() *config.RuntimeSettings, onLog func(level, msg string)) *Service {
@@ -72,6 +95,106 @@ func NewService(mt *metatube.Client, getSettings func() *config.RuntimeSettings,
 		pendingPaths: make(map[string]struct{}),
 		recentItems:  make(map[string]time.Time),
 	}
+}
+
+func (s *Service) getEmbyClient() *http.Client {
+	s.hcMu.Lock()
+	defer s.hcMu.Unlock()
+	if s.embyHC == nil {
+		s.embyHC = config.NewHTTPClient("", 25*time.Second)
+	}
+	return s.embyHC
+}
+
+func (s *Service) getImageClient(proxyURL string) *http.Client {
+	s.hcMu.Lock()
+	defer s.hcMu.Unlock()
+	if s.imgHC == nil || s.imgHCProxy != proxyURL {
+		s.imgHC = config.NewHTTPClient(proxyURL, 20*time.Second)
+		s.imgHCProxy = proxyURL
+	}
+	return s.imgHC
+}
+
+func (s *Service) invalidateSummaryCache() {
+	s.summaryMu.Lock()
+	s.summaryCache = nil
+	s.summaryMu.Unlock()
+}
+
+// GetLibrarySummary queries Emby/Jellyfin for real movie coverage counts (total, multi-stills,
+// local trailers, MetaTube linked) with a 30s TTL cache so Dashboard stays fast & live.
+func (s *Service) GetLibrarySummary(ctx context.Context, forceRefresh bool) *LibrarySummary {
+	rt := s.getSettings()
+	if rt.MediaServerType == "" || strings.EqualFold(rt.MediaServerType, "none") || strings.TrimSpace(rt.MediaServerURL) == "" {
+		return &LibrarySummary{Connected: false, Error: "未配置媒体服务器"}
+	}
+
+	if !forceRefresh {
+		s.summaryMu.Lock()
+		if s.summaryCache != nil && time.Since(s.summaryAt) < 30*time.Second {
+			cp := *s.summaryCache
+			s.summaryMu.Unlock()
+			return &cp
+		}
+		s.summaryMu.Unlock()
+	}
+
+	base, key, err := requireServerConfig(rt)
+	if err != nil {
+		return &LibrarySummary{Connected: false, Error: err.Error()}
+	}
+	hc := s.getEmbyClient()
+
+	info, err := s.TestConnection(ctx)
+	if err != nil {
+		return &LibrarySummary{Connected: false, Error: err.Error()}
+	}
+
+	u := fmt.Sprintf("%s/Items?Recursive=true&IncludeItemTypes=Movie&Fields=ProviderIds,BackdropImageTags,LocalTrailerCount&Limit=2000", base)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	setAuthHeader(req, key)
+	resp, err := hc.Do(req)
+	if err != nil {
+		return &LibrarySummary{Connected: true, ServerName: info.ServerName, Version: info.Version, Error: err.Error()}
+	}
+	defer resp.Body.Close()
+
+	sum := &LibrarySummary{
+		Connected:  true,
+		ServerName: info.ServerName,
+		Version:    info.Version,
+	}
+	if resp.StatusCode == http.StatusOK {
+		var payload struct {
+			Items            []embyMovieItem `json:"Items"`
+			TotalRecordCount int             `json:"TotalRecordCount"`
+		}
+		if json.NewDecoder(resp.Body).Decode(&payload) == nil {
+			sum.TotalMovies = payload.TotalRecordCount
+			if sum.TotalMovies == 0 {
+				sum.TotalMovies = len(payload.Items)
+			}
+			for _, it := range payload.Items {
+				if len(it.BackdropImageTags) > 1 {
+					sum.WithStillsCount++
+				}
+				if it.LocalTrailerCount > 0 {
+					sum.WithTrailerCount++
+				}
+				if strings.TrimSpace(it.ProviderIds["MetaTube"]) != "" {
+					sum.WithMetaTubeCount++
+				}
+			}
+		}
+	}
+
+	s.summaryMu.Lock()
+	cp := *sum
+	s.summaryCache = &cp
+	s.summaryAt = time.Now()
+	s.summaryMu.Unlock()
+	return sum
 }
 
 func (s *Service) Stop() {
@@ -330,7 +453,7 @@ func (s *Service) EnrichItemStills(ctx context.Context, itemID string, maxStills
 		maxStills = 8
 	}
 
-	hc := config.NewHTTPClient("", 20*time.Second)
+	hc := s.getEmbyClient()
 	u := fmt.Sprintf("%s/Items?Ids=%s&Fields=ProviderIds,BackdropImageTags,Path", base, url.QueryEscape(itemID))
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	setAuthHeader(req, key)
@@ -365,7 +488,7 @@ func (s *Service) EnrichLibraryStills(ctx context.Context, maxStills, limit int,
 		limit = 50
 	}
 
-	hc := config.NewHTTPClient("", 25*time.Second)
+	hc := s.getEmbyClient()
 	u := fmt.Sprintf("%s/Items?Recursive=true&IncludeItemTypes=Movie&Fields=ProviderIds,BackdropImageTags,Path&Limit=%d", base, limit)
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	setAuthHeader(req, key)
@@ -464,7 +587,68 @@ func (s *Service) uploadStillsForEmbyItem(
 		return 0, nil
 	}
 
-	imgHC := config.NewHTTPClient(rt.ProxyURL, 20*time.Second)
+	imgHC := s.getImageClient(rt.ProxyURL)
+
+	// Filter non-placeholder candidate URLs and fetch concurrently (4 workers) preserving order!
+	var candidates []string
+	maxFetch := maxStills + 4
+	for _, rawURL := range stillURLs {
+		if len(candidates) >= maxFetch {
+			break
+		}
+		if !fsutil.IsPlaceholderImageURL(rawURL) {
+			candidates = append(candidates, rawURL)
+		}
+	}
+	if len(candidates) == 0 {
+		return 0, nil
+	}
+
+	type fetchedStill struct {
+		data []byte
+		ct   string
+		sha  string
+	}
+	results := make([]*fetchedStill, len(candidates))
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for idx, rawURL := range candidates {
+		wg.Add(1)
+		go func(i int, u string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			imgReq, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+			if err != nil {
+				return
+			}
+			imgReq.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+			if referer != "" {
+				imgReq.Header.Set("Referer", referer)
+			}
+			imgResp, err := imgHC.Do(imgReq)
+			if err != nil || imgResp.StatusCode != http.StatusOK {
+				if imgResp != nil {
+					imgResp.Body.Close()
+				}
+				return
+			}
+			rawImg, _ := io.ReadAll(io.LimitReader(imgResp.Body, 12*1024*1024))
+			ct := imgResp.Header.Get("Content-Type")
+			imgResp.Body.Close()
+
+			meta, err := fsutil.InspectImage(rawImg, 320, 180)
+			if err != nil {
+				return
+			}
+			if !strings.HasPrefix(ct, "image/") {
+				ct = "image/jpeg"
+			}
+			results[i] = &fetchedStill{data: rawImg, ct: ct, sha: meta.SHA256}
+		}(idx, rawURL)
+	}
+	wg.Wait()
+
 	seenSHA := make(map[string]bool)
 	uploaded := 0
 	// Start at Backdrop index 1 if Backdrop 0 (main HD cover) already exists, otherwise start at 0!
@@ -473,42 +657,19 @@ func (s *Service) uploadStillsForEmbyItem(
 		nextIdx = 0
 	}
 
-	for _, rawURL := range stillURLs {
+	for _, f := range results {
 		if uploaded >= maxStills {
 			break
 		}
-		if fsutil.IsPlaceholderImageURL(rawURL) {
+		if f == nil || seenSHA[f.sha] {
 			continue
 		}
-		imgReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-		imgReq.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-		if referer != "" {
-			imgReq.Header.Set("Referer", referer)
-		}
-		imgResp, err := imgHC.Do(imgReq)
-		if err != nil || imgResp.StatusCode != http.StatusOK {
-			if imgResp != nil {
-				imgResp.Body.Close()
-			}
-			continue
-		}
-		rawImg, _ := io.ReadAll(io.LimitReader(imgResp.Body, 12*1024*1024))
-		ct := imgResp.Header.Get("Content-Type")
-		imgResp.Body.Close()
+		seenSHA[f.sha] = true
 
-		meta, err := fsutil.InspectImage(rawImg, 320, 180)
-		if err != nil || seenSHA[meta.SHA256] {
-			continue
-		}
-		seenSHA[meta.SHA256] = true
-		if !strings.HasPrefix(ct, "image/") {
-			ct = "image/jpeg"
-		}
-
-		b64 := base64.StdEncoding.EncodeToString(rawImg)
+		b64 := base64.StdEncoding.EncodeToString(f.data)
 		upURL := fmt.Sprintf("%s/Items/%s/Images/Backdrop/%d", base, url.PathEscape(it.ID), nextIdx)
 		upReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, upURL, strings.NewReader(b64))
-		upReq.Header.Set("Content-Type", ct)
+		upReq.Header.Set("Content-Type", f.ct)
 		setAuthHeader(upReq, key)
 		upResp, err := embyHC.Do(upReq)
 		if err != nil || upResp.StatusCode >= 400 {
@@ -521,8 +682,11 @@ func (s *Service) uploadStillsForEmbyItem(
 		uploaded++
 		nextIdx++
 	}
-	if uploaded > 0 && s.onLog != nil {
-		s.onLog("info", fmt.Sprintf("emby enriched %s (%s): uploaded %d HD backdrop stills", it.Name, it.ID, uploaded))
+	if uploaded > 0 {
+		s.invalidateSummaryCache()
+		if s.onLog != nil {
+			s.onLog("info", fmt.Sprintf("emby enriched %s (%s): uploaded %d HD backdrop stills", it.Name, it.ID, uploaded))
+		}
 	}
 	return uploaded, nil
 }
@@ -542,7 +706,7 @@ func (s *Service) TriggerGenerateTrailersAndScan(ctx context.Context) (bool, err
 	if err != nil {
 		return false, err
 	}
-	hc := config.NewHTTPClient("", 20*time.Second)
+	hc := s.getEmbyClient()
 
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+"/ScheduledTasks", nil)
 	setAuthHeader(req, key)
@@ -617,6 +781,7 @@ func (s *Service) TriggerGenerateTrailersAndScan(ctx context.Context) (bool, err
 	if err := s.RefreshNow(ctx, nil); err != nil {
 		return true, fmt.Errorf("Generate Trailers ok, but library refresh failed: %w", err)
 	}
+	s.invalidateSummaryCache()
 	if s.onLog != nil {
 		s.onLog("info", "emby auto-pipeline completed: Generate Trailers + Library Refresh triggered")
 	}

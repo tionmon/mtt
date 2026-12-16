@@ -173,6 +173,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/mediaserver/actors/backfill", auth(s.handleActorBackfill))
 	s.mux.HandleFunc("POST /api/v1/mediaserver/enrich", auth(s.handleMediaServerEnrich))
 	s.mux.HandleFunc("POST /api/v1/mediaserver/trailers/generate", auth(s.handleMediaServerGenerateTrailers))
+	s.mux.HandleFunc("POST /api/v1/gateway/diagnose", auth(s.handleGatewayDiagnose))
 	s.mux.HandleFunc("GET /api/v1/bridge/check", auth(s.handleBridgeCheck))
 
 	// Audit, 5-Domain Cache, Logs & Sanitized Export, DB Backup
@@ -304,18 +305,49 @@ func (s *Server) handleRotateAPIKey(w http.ResponseWriter, _ *http.Request) {
 // ---------- Meta, Stats & SSE ----------
 
 func (s *Server) handleMetaHealth(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()
-	info, err := s.d.MetaTube.Health(ctx)
-	providers, _ := s.d.MetaTube.Providers(ctx)
+	rt := s.getSettings()
+	forceRefresh := r.URL.Query().Get("refresh") == "1" || r.URL.Query().Get("refresh") == "true"
+
+	var info *metatube.AppInfo
+	var infoErr error
+	var providers *metatube.ProvidersData
+	var msSummary *mediaserver.LibrarySummary
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		info, infoErr = s.d.MetaTube.Health(ctx)
+		if infoErr == nil {
+			providers, _ = s.d.MetaTube.Providers(ctx)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		msSummary = s.d.MediaServer.GetLibrarySummary(ctx, forceRefresh)
+	}()
+	wg.Wait()
+
+	since24h := time.Now().Add(-24 * time.Hour)
 	res := map[string]any{
-		"metatube_url": s.getSettings().MetaTubeURL,
-		"connected":    err == nil,
-		"info":         info,
-		"providers":    providers,
+		"edition":                  "plus",
+		"version":                  AppVersion,
+		"metatube_url":             rt.MetaTubeURL,
+		"public_base_url":          rt.PublicBaseURL,
+		"connected":                infoErr == nil,
+		"info":                     info,
+		"providers":                providers,
+		"mediaserver_type":         rt.MediaServerType,
+		"mediaserver":              msSummary,
+		"translation_cache":        s.d.Store.CountTranslationCache(),
+		"trailer_cooldowns":        s.d.Trailers.CooldownSnapshot(),
+		"gateway_events_24h":       s.d.Store.CountEventLogsSince("gateway", since24h),
+		"mediaserver_events_24h":   s.d.Store.CountEventLogsSince("mediaserver", since24h),
 	}
-	if err != nil {
-		res["error"] = err.Error()
+	if infoErr != nil {
+		res["error"] = infoErr.Error()
 	}
 	writeJSON(w, http.StatusOK, res)
 }
@@ -1250,6 +1282,50 @@ func (s *Server) handleMediaServerGenerateTrailers(w http.ResponseWriter, r *htt
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"triggered": ran})
+}
+
+func (s *Server) handleGatewayDiagnose(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Filename       string `json:"filename"`
+		ResolveTrailer bool   `json:"resolve_trailer"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	rt := s.getSettings()
+	cfg := parser.CleanerConfig{
+		Words:          rt.CleanerWords,
+		Regexes:        rt.CleanerRegexes,
+		JunkExtensions: rt.JunkExtensions,
+		JunkKeywords:   rt.JunkKeywords,
+	}
+	parsed := parser.ParsePath(strings.TrimSpace(body.Filename), cfg)
+	resp := map[string]any{"parsed": parsed}
+	if parsed.Number == "" {
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	hits, err := s.d.MetaTube.SearchMovieWithFallback(ctx, parsed, "", "", "")
+	if err != nil {
+		resp["search_error"] = err.Error()
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	if len(hits) > 5 {
+		hits = hits[:5]
+	}
+	resp["hits"] = hits
+	if body.ResolveTrailer && len(hits) > 0 {
+		if cands, tErr := s.d.Trailers.Resolve(ctx, parsed.Number, hits[0].Provider, hits[0].ID, nil); tErr == nil && len(cands) > 0 {
+			resp["trailer_candidates"] = cands
+			resp["signed_stream_url"] = s.d.Trailers.BuildDynamicSTRMURL(rt.PublicBaseURL, parsed.Number, cands[0].Provider, cands[0].ID)
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleMediaServerEnrich(w http.ResponseWriter, r *http.Request) {

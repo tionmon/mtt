@@ -11,6 +11,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -337,34 +338,55 @@ func (h *Handler) HandleMovieInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	info.PreviewImages = validStills
 
-	// 3. Cross-source HD stills backfill
-	if len(info.PreviewImages) == 0 && canonicalNum != "" {
-		parsed := parser.ParsePath(canonicalNum+".mp4", parser.DefaultCleanerConfig())
-		if hits, hErr := h.d.MetaTube.SearchMovieWithFallback(ctx, parsed, canonicalNum, "", ""); hErr == nil {
-			for _, hit := range hits {
-				if strings.EqualFold(hit.Provider, info.Provider) && hit.ID == info.ID {
-					continue
+	// 3 & 4. Run cross-source HD stills backfill and dynamic trailer resolution IN PARALLEL
+	if canonicalNum != "" {
+		needStills := len(info.PreviewImages) == 0
+		var wg sync.WaitGroup
+		var extraStills []string
+		var signedTrailer string
+
+		if needStills {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				parsed := parser.ParsePath(canonicalNum+".mp4", parser.DefaultCleanerConfig())
+				hits, hErr := h.d.MetaTube.SearchMovieWithFallback(ctx, parsed, canonicalNum, "", "")
+				if hErr != nil {
+					return
 				}
-				if alt, aErr := h.d.MetaTube.GetMovieInfo(ctx, hit.Provider, hit.ID, true); aErr == nil && len(alt.PreviewImages) > 0 {
-					for _, u := range alt.PreviewImages {
-						if !fsutil.IsPlaceholderImageURL(u) {
-							info.PreviewImages = append(info.PreviewImages, u)
+				for _, hit := range hits {
+					if strings.EqualFold(hit.Provider, info.Provider) && hit.ID == info.ID {
+						continue
+					}
+					if alt, aErr := h.d.MetaTube.GetMovieInfo(ctx, hit.Provider, hit.ID, true); aErr == nil && len(alt.PreviewImages) > 0 {
+						for _, u := range alt.PreviewImages {
+							if !fsutil.IsPlaceholderImageURL(u) {
+								extraStills = append(extraStills, u)
+							}
+						}
+						if len(extraStills) > 0 {
+							return
 						}
 					}
-					if len(info.PreviewImages) > 0 {
-						break
-					}
 				}
-			}
+			}()
 		}
-	}
 
-	// 4. Cross-source dynamic signed trailer injection
-	if canonicalNum != "" {
-		if cands, tErr := h.d.Trailers.Resolve(ctx, canonicalNum, info.Provider, info.ID, nil); tErr == nil && len(cands) > 0 {
-			best := cands[0]
-			signedURL := h.d.Trailers.BuildDynamicSTRMURL(rt.PublicBaseURL, canonicalNum, best.Provider, best.ID)
-			info.PreviewVideoURL = signedURL
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if cands, tErr := h.d.Trailers.Resolve(ctx, canonicalNum, info.Provider, info.ID, nil); tErr == nil && len(cands) > 0 {
+				best := cands[0]
+				signedTrailer = h.d.Trailers.BuildDynamicSTRMURL(rt.PublicBaseURL, canonicalNum, best.Provider, best.ID)
+			}
+		}()
+
+		wg.Wait()
+		if len(extraStills) > 0 {
+			info.PreviewImages = append(info.PreviewImages, extraStills...)
+		}
+		if signedTrailer != "" {
+			info.PreviewVideoURL = signedTrailer
 			info.PreviewVideoHLSURL = ""
 		}
 	}

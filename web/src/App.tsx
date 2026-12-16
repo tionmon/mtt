@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react'
 import {
   Activity,
+  ChevronDown,
+  ChevronRight,
   Eye,
   EyeOff,
   Film,
@@ -32,6 +34,7 @@ export default function App() {
   const [page, setPage] = useState<Page>('dashboard')
   const [dark, setDark] = useState(() => localStorage.getItem('mtt_theme') !== 'light')
   const [blurNSFW, setBlurNSFW] = useState(() => localStorage.getItem('mtt_blur') === 'true')
+  const [showLocalTools, setShowLocalTools] = useState(() => localStorage.getItem('mtt_plus_show_local') === 'true')
   const [sseTick, setSseTick] = useState(0)
   const [toast, setToast] = useState<string | null>(null)
 
@@ -63,6 +66,10 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('mtt_blur', String(blurNSFW))
   }, [blurNSFW])
+
+  useEffect(() => {
+    localStorage.setItem('mtt_plus_show_local', String(showLocalTools))
+  }, [showLocalTools])
 
   // Subscribe to live SSE task stream when authenticated (never clobbers Settings form!)
   useEffect(() => {
@@ -121,15 +128,18 @@ export default function App() {
     )
   }
 
-  const nav: { id: Page; label: string; icon: any }[] = [
-    { id: 'dashboard', label: '仪表盘', icon: LayoutDashboard },
-    { id: 'libraries', label: '媒体库 & 清洗', icon: FolderCog },
+  const coreNav: { id: Page; label: string; icon: any }[] = [
+    { id: 'dashboard', label: '网关与概览', icon: LayoutDashboard },
     { id: 'tasks', label: '任务与日志', icon: Activity },
+    { id: 'settings', label: '系统设置', icon: Settings },
+  ]
+
+  const localNav: { id: Page; label: string; icon: any }[] = [
+    { id: 'libraries', label: '媒体库 & 清洗', icon: FolderCog },
     { id: 'media', label: '媒体与裁剪', icon: Film },
     { id: 'wash', label: '洗版与回收站', icon: Recycle },
     { id: 'subtitles', label: '三源字幕', icon: Subtitles },
     { id: 'audit', label: '体检与缓存', icon: ShieldCheck },
-    { id: 'settings', label: '系统设置', icon: Settings },
   ]
 
   return (
@@ -166,7 +176,10 @@ export default function App() {
         </div>
 
         <nav className="p-2 flex lg:flex-col gap-1 overflow-x-auto">
-          {nav.map((item) => {
+          <div className="hidden lg:block px-3 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+            Emby 增强网关
+          </div>
+          {coreNav.map((item) => {
             const Icon = item.icon
             const active = page === item.id
             return (
@@ -184,6 +197,34 @@ export default function App() {
               </button>
             )
           })}
+
+          <button
+            onClick={() => setShowLocalTools(!showLocalTools)}
+            className="mt-0 lg:mt-2 flex items-center justify-between gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-semibold text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-900 whitespace-nowrap transition"
+          >
+            <span>本地整理工具 ({localNav.length})</span>
+            {showLocalTools ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+          </button>
+
+          {showLocalTools &&
+            localNav.map((item) => {
+              const Icon = item.icon
+              const active = page === item.id
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => setPage(item.id)}
+                  className={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium whitespace-nowrap transition ${
+                    active
+                      ? 'bg-indigo-600/10 text-indigo-600 dark:text-indigo-400'
+                      : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-900'
+                  }`}
+                >
+                  <Icon className="w-4 h-4 shrink-0" />
+                  {item.label}
+                </button>
+              )
+            })}
         </nav>
 
         <div className="mt-auto hidden lg:flex items-center justify-between px-4 py-3 border-t border-zinc-200 dark:border-zinc-800 text-xs text-zinc-500">
@@ -198,7 +239,7 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1 min-w-0 p-4 lg:p-6 max-w-7xl mx-auto w-full">
-        {page === 'dashboard' && <DashboardView onToast={showToast} />}
+        {page === 'dashboard' && <DashboardView apiKey={auth.api_key || ''} onToast={showToast} />}
         {page === 'libraries' && <LibrariesView onToast={showToast} />}
         {page === 'tasks' && <TasksView sseTick={sseTick} onToast={showToast} />}
         {page === 'media' && <MediaView blurNSFW={blurNSFW} onToast={showToast} />}

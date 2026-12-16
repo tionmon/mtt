@@ -423,7 +423,7 @@ function ToolsView({ showToast }: { showToast: (m: string) => void }) {
         method: 'POST',
         body: JSON.stringify({ max_stills: 8, limit: enrichLimit, force: enrichForce }),
       })
-      const msg = `存量补剧照完成：扫描 ${res.scanned ?? 0} 部，成功补图 ${res.enriched ?? 0} 部（共上传 ${res.stills_uploaded ?? 0} 张高清剧照），跳过 ${res.skipped ?? 0} 部`
+      const msg = `存量补剧照完成：检查 ${res.checked ?? 0} 部，成功补图 ${res.enriched ?? 0} 部（共上传 ${res.stills_uploaded ?? 0} 张高清剧照），跳过 ${res.skipped ?? 0} 部`
       setActionSummary(msg)
       showToast(msg)
     } catch (err: any) {

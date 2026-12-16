@@ -1239,6 +1239,33 @@ func (s *Store) ListEventLogs(module string, limit int) ([]EventLog, error) {
 	return out, rows.Err()
 }
 
+// PruneEventLogs retains the newest keep rows and deletes older rows to prevent unbounded DB growth.
+func (s *Store) PruneEventLogs(keep int) (int64, error) {
+	if keep <= 0 {
+		keep = 5000
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	res, err := s.writeDB.Exec(`
+DELETE FROM event_logs
+WHERE id NOT IN (SELECT id FROM event_logs ORDER BY id DESC LIMIT ?)
+`, keep)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// CountEventLogsSince returns how many log entries a module recorded since the given UTC timestamp.
+func (s *Store) CountEventLogsSince(module string, since time.Time) int64 {
+	var n int64
+	_ = s.readDB.QueryRow(
+		`SELECT COUNT(1) FROM event_logs WHERE module = ? AND created_at >= ?`,
+		module, since.UTC().Format("2006-01-02 15:04:05"),
+	).Scan(&n)
+	return n
+}
+
 // ReadDB exposes the read-only pool for aggregate stats queries.
 func (s *Store) ReadDB() *sql.DB { return s.readDB }
 
