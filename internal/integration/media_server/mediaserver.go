@@ -58,6 +58,9 @@ type Service struct {
 	mu           sync.Mutex
 	pendingPaths map[string]struct{}
 	timer        *time.Timer
+	trailerTimer *time.Timer
+	recentItems  map[string]time.Time
+	trailerMu    sync.Mutex
 	stopped      bool
 }
 
@@ -67,6 +70,7 @@ func NewService(mt *metatube.Client, getSettings func() *config.RuntimeSettings,
 		getSettings:  getSettings,
 		onLog:        onLog,
 		pendingPaths: make(map[string]struct{}),
+		recentItems:  make(map[string]time.Time),
 	}
 }
 
@@ -75,6 +79,9 @@ func (s *Service) Stop() {
 	s.stopped = true
 	if s.timer != nil {
 		s.timer.Stop()
+	}
+	if s.trailerTimer != nil {
+		s.trailerTimer.Stop()
 	}
 	s.mu.Unlock()
 }
@@ -520,7 +527,150 @@ func (s *Service) uploadStillsForEmbyItem(
 	return uploaded, nil
 }
 
+// TriggerGenerateTrailersAndScan finds Emby's MetaTube "Generate Trailers" scheduled task,
+// runs it to write trailers/*.strm from ProviderIds.TrailerUrl, waits for completion,
+// and triggers an Emby library scan so the native Trailer button appears automatically.
+func (s *Service) TriggerGenerateTrailersAndScan(ctx context.Context) (bool, error) {
+	s.trailerMu.Lock()
+	defer s.trailerMu.Unlock()
+
+	rt := s.getSettings()
+	if !strings.EqualFold(rt.MediaServerType, "emby") {
+		return false, nil
+	}
+	base, key, err := requireServerConfig(rt)
+	if err != nil {
+		return false, err
+	}
+	hc := config.NewHTTPClient("", 20*time.Second)
+
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+"/ScheduledTasks", nil)
+	setAuthHeader(req, key)
+	resp, err := hc.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("list scheduled tasks HTTP %d", resp.StatusCode)
+	}
+	var tasks []struct {
+		ID    string `json:"Id"`
+		Name  string `json:"Name"`
+		State string `json:"State"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&tasks); err != nil {
+		return false, err
+	}
+
+	var taskID, taskState string
+	for _, t := range tasks {
+		if strings.EqualFold(strings.TrimSpace(t.Name), "Generate Trailers") {
+			taskID = t.ID
+			taskState = t.State
+			break
+		}
+	}
+	if taskID == "" {
+		return false, nil
+	}
+
+	// Start task if idle
+	if strings.EqualFold(taskState, "Idle") {
+		runReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, base+"/ScheduledTasks/Running/"+url.PathEscape(taskID), nil)
+		setAuthHeader(runReq, key)
+		runResp, err := hc.Do(runReq)
+		if err != nil {
+			return false, err
+		}
+		runResp.Body.Close()
+		if runResp.StatusCode >= 400 {
+			return false, fmt.Errorf("run Generate Trailers HTTP %d", runResp.StatusCode)
+		}
+	}
+
+	// Poll up to 30s until Generate Trailers finishes
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+		chkReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+"/ScheduledTasks/"+url.PathEscape(taskID), nil)
+		setAuthHeader(chkReq, key)
+		chkResp, err := hc.Do(chkReq)
+		if err != nil {
+			continue
+		}
+		var st struct {
+			State string `json:"State"`
+		}
+		_ = json.NewDecoder(chkResp.Body).Decode(&st)
+		chkResp.Body.Close()
+		if strings.EqualFold(st.State, "Idle") {
+			break
+		}
+	}
+
+	// Trigger Emby library scan so Emby indexes the newly created trailers/*.strm files
+	if err := s.RefreshNow(ctx, nil); err != nil {
+		return true, fmt.Errorf("Generate Trailers ok, but library refresh failed: %w", err)
+	}
+	if s.onLog != nil {
+		s.onLog("info", "emby auto-pipeline completed: Generate Trailers + Library Refresh triggered")
+	}
+	return true, nil
+}
+
+func (s *Service) scheduleTrailerPipeline() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped {
+		return
+	}
+	debounce := 15 * time.Second
+	if rt := s.getSettings(); rt != nil && rt.MediaServerDebounceSec > 0 {
+		debounce = time.Duration(rt.MediaServerDebounceSec) * time.Second
+	}
+	if s.trailerTimer != nil {
+		s.trailerTimer.Reset(debounce)
+		return
+	}
+	s.trailerTimer = time.AfterFunc(debounce, func() {
+		s.mu.Lock()
+		s.trailerTimer = nil
+		s.mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		if _, err := s.TriggerGenerateTrailersAndScan(ctx); err != nil && s.onLog != nil {
+			s.onLog("warn", fmt.Sprintf("emby auto Generate Trailers pipeline failed: %v", err))
+		}
+	})
+}
+
+func (s *Service) markItemRecent(itemID string) bool {
+	if itemID == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	// Prune old entries
+	for k, ts := range s.recentItems {
+		if now.Sub(ts) > 5*time.Minute {
+			delete(s.recentItems, k)
+		}
+	}
+	if prev, ok := s.recentItems[itemID]; ok && now.Sub(prev) < 5*time.Minute {
+		return true
+	}
+	s.recentItems[itemID] = now
+	return false
+}
+
 // HandleWebhook processes Emby/Jellyfin incoming Webhook notifications (e.g. library.new).
+// Guards against non-Movie items (like generated Trailer entries) to prevent feedback loops.
 func (s *Service) HandleWebhook(body []byte) (event string, itemName string) {
 	var raw map[string]any
 	if json.Unmarshal(body, &raw) != nil {
@@ -531,13 +681,16 @@ func (s *Service) HandleWebhook(body []byte) (event string, itemName string) {
 	} else if ev, ok := raw["NotificationType"].(string); ok {
 		event = ev
 	}
-	var itemID string
+	var itemID, itemType string
 	if item, ok := raw["Item"].(map[string]any); ok {
 		if n, ok := item["Name"].(string); ok {
 			itemName = n
 		}
 		if id, ok := item["Id"].(string); ok {
 			itemID = id
+		}
+		if tp, ok := item["Type"].(string); ok {
+			itemType = tp
 		}
 	} else if n, ok := raw["Name"].(string); ok {
 		itemName = n
@@ -546,15 +699,29 @@ func (s *Service) HandleWebhook(body []byte) (event string, itemName string) {
 	evLower := strings.ToLower(event)
 	isNewItem := strings.Contains(evLower, "library.new") || strings.Contains(evLower, "itemadded")
 	if isNewItem {
-		// Automatically enrich new Emby movie with HD stills Backdrops (zero disk writes!)
+		// Strictly filter to Movie items so newly indexed Trailer/Person items never cause feedback loops!
+		if itemType != "" && !strings.EqualFold(itemType, "Movie") {
+			return event, itemName
+		}
+		if itemID != "" && s.markItemRecent(itemID) {
+			return event, itemName
+		}
+
+		// 1. Immediately enrich new Emby movie with HD stills Backdrops (zero disk writes!)
 		if itemID != "" {
 			go func(id string) {
+				// Short pause so Emby finishes saving primary metadata before Backdrop/1..8 upload
+				time.Sleep(3 * time.Second)
 				ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 				defer cancel()
 				_, _ = s.EnrichItemStills(ctx, id, 8, false)
 			}(itemID)
 		}
-		// If configured, also backfill missing actor portraits
+
+		// 2. Schedule debounced MetaTube "Generate Trailers" + Emby Library Refresh (1 batch run per burst!)
+		s.scheduleTrailerPipeline()
+
+		// 3. If configured, also backfill missing actor portraits
 		if s.getSettings().MediaServerAutoActorSync {
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

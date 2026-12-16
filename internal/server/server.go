@@ -171,6 +171,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/mediaserver/refresh", auth(s.handleMediaServerRefresh))
 	s.mux.HandleFunc("POST /api/v1/mediaserver/actors/backfill", auth(s.handleActorBackfill))
 	s.mux.HandleFunc("POST /api/v1/mediaserver/enrich", auth(s.handleMediaServerEnrich))
+	s.mux.HandleFunc("POST /api/v1/mediaserver/trailers/generate", auth(s.handleMediaServerGenerateTrailers))
 	s.mux.HandleFunc("GET /api/v1/bridge/check", auth(s.handleBridgeCheck))
 
 	// Audit, 5-Domain Cache, Logs & Sanitized Export, DB Backup
@@ -191,10 +192,20 @@ func (s *Server) registerRoutes() {
 	// MetaTube-compatible enhanced gateway (/v1/* and /gateway/v1/*) for Emby/Jellyfin MetaTube plugins
 	s.registerGatewayRoutes()
 
-	// Embedded WebUI SPA fallback (with JSON content negotiation on GET / for MetaTube client health checks)
+	// Embedded WebUI SPA fallback (with JSON content negotiation & ?redirect=Provider:ID for MetaTube Emby links)
 	spa := spaHandler()
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" && r.Method == http.MethodGet {
+			if redir := strings.TrimSpace(r.URL.Query().Get("redirect")); redir != "" {
+				if parts := strings.SplitN(redir, ":", 2); len(parts) == 2 {
+					ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+					defer cancel()
+					if info, err := s.d.MetaTube.GetMovieInfo(ctx, parts[0], parts[1], true); err == nil && info.Homepage != "" {
+						http.Redirect(w, r, info.Homepage, http.StatusFound)
+						return
+					}
+				}
+			}
 			accept := strings.ToLower(r.Header.Get("Accept"))
 			ua := strings.ToLower(r.Header.Get("User-Agent"))
 			if (strings.Contains(accept, "application/json") && !strings.Contains(accept, "text/html")) ||
@@ -1248,7 +1259,18 @@ func (s *Server) handleQBPoll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMediaServerWebhook(w http.ResponseWriter, r *http.Request) {
-	raw, _ := io.ReadAll(io.LimitReader(r.Body, 2*1024*1024))
+	var raw []byte
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err := r.ParseMultipartForm(4 << 20); err == nil {
+			if dataStr := r.FormValue("data"); dataStr != "" {
+				raw = []byte(dataStr)
+			}
+		}
+	}
+	if len(raw) == 0 {
+		raw, _ = io.ReadAll(io.LimitReader(r.Body, 2*1024*1024))
+	}
 	ev, name := s.d.MediaServer.HandleWebhook(raw)
 	s.d.Store.AddEventLog("mediaserver", "info", fmt.Sprintf("webhook received: event=%s item=%s", ev, name), nil)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "event": ev, "item": name})
@@ -1270,6 +1292,15 @@ func (s *Server) handleActorBackfill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleMediaServerGenerateTrailers(w http.ResponseWriter, r *http.Request) {
+	ran, err := s.d.MediaServer.TriggerGenerateTrailersAndScan(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"triggered": ran})
 }
 
 func (s *Server) handleMediaServerEnrich(w http.ResponseWriter, r *http.Request) {
