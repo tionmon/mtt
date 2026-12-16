@@ -247,14 +247,17 @@ func (a *AuthManager) IsAuthenticated(r *http.Request) (bool, string) {
 
 func (a *AuthManager) sign(payload string) string {
 	mac := hmac.New(sha256.New, []byte(a.hmacSecret))
-	mac.Write([]byte(payload))
+	mac.Write([]byte("session|" + payload))
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
+// hashPassword computes iterated HMAC-SHA256 key stretching (100,000 rounds, zero external deps).
 func hashPassword(password, salt string) string {
 	h := sha256.Sum256([]byte(salt + ":" + password))
-	for i := 0; i < 4096; i++ {
-		h = sha256.Sum256(append(h[:], []byte(salt)...))
+	for i := 0; i < 100000; i++ {
+		mac := hmac.New(sha256.New, []byte(salt))
+		mac.Write(h[:])
+		copy(h[:], mac.Sum(nil))
 	}
 	return hex.EncodeToString(h[:])
 }
