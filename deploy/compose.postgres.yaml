@@ -1,0 +1,60 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: metatube-postgres
+    restart: unless-stopped
+    environment:
+      - POSTGRES_DB=metatube
+      - POSTGRES_USER=metatube
+      - POSTGRES_PASSWORD=${PG_PASSWORD:-metatube_secret}
+    volumes:
+      - ./pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U metatube"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  metatube:
+    image: ghcr.io/metatube-community/metatube-server:latest
+    container_name: metatube-server
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command:
+      - "-dsn"
+      - "postgres://metatube:${PG_PASSWORD:-metatube_secret}@postgres:5432/metatube?sslmode=disable"
+      - "-port"
+      - "8080"
+      - "-token"
+      - "${METATUBE_TOKEN:-change-me-token}"
+    environment:
+      - TZ=Asia/Shanghai
+      - HTTP_PROXY=${PROXY_URL:-}
+      - HTTPS_PROXY=${PROXY_URL:-}
+
+  mtt:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: ghcr.io/mtt-project/mtt:latest
+    container_name: mtt
+    restart: unless-stopped
+    depends_on:
+      - metatube
+    environment:
+      - TZ=Asia/Shanghai
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - MTT_SERVER_URL=http://metatube:8080
+      - MTT_SERVER_TOKEN=${METATUBE_TOKEN:-change-me-token}
+      - MTT_PUBLIC_BASE_URL=${MTT_PUBLIC_BASE_URL:-http://127.0.0.1:9300}
+      - HTTP_PROXY=${PROXY_URL:-}
+      - HTTPS_PROXY=${PROXY_URL:-}
+    volumes:
+      - ./mtt-data:/data
+      - ${DOWNLOADS_DIR:-./downloads}:/downloads
+      - ${MEDIA_DIR:-./media}:/media
+    ports:
+      - "9300:9300"

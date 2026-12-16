@@ -1,0 +1,20 @@
+[Unit]
+Description=mtt — MetaTube Companion Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mtt
+Group=mtt
+WorkingDirectory=/var/lib/mtt
+Environment="MTT_DATA_DIR=/var/lib/mtt"
+Environment="MTT_LISTEN=:9300"
+ExecStart=/usr/local/bin/mtt serve --config /etc/mtt/config.yaml
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=35s
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

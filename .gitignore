@@ -1,0 +1,18 @@
+# Binaries & build outputs
+/mtt
+/mtt.exe
+/dist/
+/data/
+*.db
+*.db-wal
+*.db-shm
+
+# Web build caches
+web/node_modules/
+internal/server/dist/assets/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

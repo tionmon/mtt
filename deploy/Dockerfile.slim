@@ -1,0 +1,39 @@
+# Slim variant without ffmpeg (~25MB total)
+FROM node:22-alpine AS web-builder
+ARG NPM_REGISTRY=https://registry.npmjs.org
+WORKDIR /src/web
+RUN npm install -g pnpm@9 --registry="${NPM_REGISTRY}"
+COPY web/package.json web/pnpm-lock.yaml* ./
+RUN pnpm install --registry="${NPM_REGISTRY}"
+COPY web/ ./
+RUN pnpm build
+
+FROM golang:1.26-alpine AS go-builder
+ARG GOPROXY=https://proxy.golang.org,direct
+ENV GOPROXY=${GOPROXY}
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
+COPY --from=web-builder /src/internal/server/dist ./internal/server/dist
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/mtt ./cmd/mtt
+
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates tzdata su-exec
+COPY --from=go-builder /out/mtt /usr/local/bin/mtt
+COPY deploy/entrypoint.sh /entrypoint.sh
+RUN chmod +x /usr/local/bin/mtt /entrypoint.sh && sed -i 's/\r$//' /entrypoint.sh
+
+ENV MTT_LISTEN=":9300" \
+    MTT_DATA_DIR="/data" \
+    TZ="Asia/Shanghai"
+
+VOLUME ["/data"]
+EXPOSE 9300
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["/usr/local/bin/mtt", "healthcheck", "--url", "http://127.0.0.1:9300/healthz"]
+
+ENTRYPOINT ["/entrypoint.sh"]
+CMD ["serve"]

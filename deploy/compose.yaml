@@ -1,0 +1,43 @@
+services:
+  metatube:
+    image: ghcr.io/metatube-community/metatube-server:latest
+    container_name: metatube-server
+    restart: unless-stopped
+    command: ["-dsn", "/config/metatube.db", "-port", "8080", "-token", "${METATUBE_TOKEN:-change-me-token}"]
+    environment:
+      - TZ=Asia/Shanghai
+      - HTTP_PROXY=${PROXY_URL:-}
+      - HTTPS_PROXY=${PROXY_URL:-}
+    volumes:
+      - ./metatube-data:/config
+    ports:
+      - "8080:8080"
+
+  mtt:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: ghcr.io/mtt-project/mtt:latest
+    container_name: mtt
+    restart: unless-stopped
+    depends_on:
+      - metatube
+    environment:
+      - TZ=Asia/Shanghai
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - UMASK=${UMASK:-022}
+      - MTT_LISTEN=:9300
+      - MTT_DATA_DIR=/data
+      - MTT_SERVER_URL=http://metatube:8080
+      - MTT_SERVER_TOKEN=${METATUBE_TOKEN:-change-me-token}
+      - MTT_PUBLIC_BASE_URL=${MTT_PUBLIC_BASE_URL:-http://127.0.0.1:9300}
+      - MTT_ALLOWED_ROOTS=/storage,/downloads,/media,/subtitles
+      - HTTP_PROXY=${PROXY_URL:-}
+      - HTTPS_PROXY=${PROXY_URL:-}
+    volumes:
+      - ./mtt-data:/data
+      # 推荐（支持同盘零拷贝 hardlink）：挂载统一父目录，例如 /mnt/data:/storage（内部含 /storage/downloads 与 /storage/media）
+      - ${STORAGE_DIR:-./storage}:/storage
+    ports:
+      - "9300:9300"
