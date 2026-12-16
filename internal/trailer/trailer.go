@@ -36,6 +36,11 @@ type Candidate struct {
 	Referer  string `json:"referer"`
 }
 
+type verifiedWinner struct {
+	cand      Candidate
+	expiresAt time.Time
+}
+
 type Service struct {
 	mt          *metatube.Client
 	hmacSecret  string
@@ -43,12 +48,14 @@ type Service struct {
 
 	mu          sync.RWMutex
 	cooldowns   map[string]time.Time // provider(lower) -> cooldown until
+	winners     map[string]verifiedWinner
 	proxyURL    string
 	proxyMode   bool
 	idleTimeout time.Duration
 	cooldownDur time.Duration
 	qualOrder   []string
 	streamHTTP  *http.Client
+	probeHTTP   *http.Client
 }
 
 func NewService(mt *metatube.Client, hmacSecret, localTmpDir string, rt *config.RuntimeSettings) *Service {
@@ -57,6 +64,7 @@ func NewService(mt *metatube.Client, hmacSecret, localTmpDir string, rt *config.
 		hmacSecret:  hmacSecret,
 		localTmpDir: localTmpDir,
 		cooldowns:   make(map[string]time.Time),
+		winners:     make(map[string]verifiedWinner),
 	}
 	s.ApplySettings(rt)
 	return s
@@ -79,12 +87,16 @@ func (s *Service) ApplySettings(rt *config.RuntimeSettings) {
 	s.cooldownDur = time.Duration(cd) * time.Minute
 	s.qualOrder = rt.TrailerQualityOrder
 	if len(s.qualOrder) == 0 {
-		s.qualOrder = []string{"4k", "hhb", "1080p", "hmb", "720p", "mhb", "576p", "540p", "mmb", "480p", "dmb_w", "dmb", "360p", "dm_w", "dm", "288p", "sm_w", "sm", "240p"}
+		s.qualOrder = []string{"4k", "vruhq", "hhb_w", "hhb", "1080p", "hmb_w", "hmb", "720p", "mhb_w", "mhb", "576p", "540p", "mmb_w", "mmb", "480p", "dmb_w", "dmb", "360p", "dm_w", "dm", "288p", "sm_w", "sm", "240p"}
 	}
-	// Stream client has NO overall Timeout; we enforce idle read timeout instead so large trailers never get cut off mid-stream.
-	s.streamHTTP = &http.Client{
-		Transport: config.NewHTTPTransport(s.proxyURL),
-	}
+	// Shared keep-alive transport so sequential Emby Range requests reuse warm TLS/SOCKS5 connections.
+	tr := config.NewHTTPTransport(s.proxyURL)
+	tr.MaxIdleConns = 64
+	tr.MaxIdleConnsPerHost = 16
+	tr.IdleConnTimeout = 90 * time.Second
+	// Stream client has NO overall Timeout; we enforce idle read timeout instead so large 4K trailers never cut off mid-stream.
+	s.streamHTTP = &http.Client{Transport: tr}
+	s.probeHTTP = &http.Client{Transport: tr, Timeout: 6 * time.Second}
 }
 
 // Sign builds a compact HMAC-SHA256 signature for Emby .strm & HLS segment URLs.
@@ -150,6 +162,7 @@ func (s *Service) MarkCooldown(provider string) {
 func (s *Service) ClearCooldowns() {
 	s.mu.Lock()
 	s.cooldowns = map[string]time.Time{}
+	s.winners = map[string]verifiedWinner{}
 	s.mu.Unlock()
 }
 
@@ -166,9 +179,38 @@ func (s *Service) CooldownSnapshot() map[string]time.Time {
 	return out
 }
 
+func (s *Service) getWinner(key string) (Candidate, bool) {
+	s.mu.RLock()
+	w, ok := s.winners[key]
+	s.mu.RUnlock()
+	if !ok || time.Now().After(w.expiresAt) {
+		return Candidate{}, false
+	}
+	if s.IsCoolingDown(w.cand.Provider) {
+		return Candidate{}, false
+	}
+	return w.cand, true
+}
+
+func (s *Service) setWinner(key string, c Candidate) {
+	if c.Type == "hls" || isHLSURL(c.URL) {
+		// Never cache short-lived dynamic HLS playlists persistently.
+		return
+	}
+	s.mu.Lock()
+	s.winners[key] = verifiedWinner{cand: c, expiresAt: time.Now().Add(2 * time.Hour)}
+	s.mu.Unlock()
+}
+
+func (s *Service) clearWinner(key string) {
+	s.mu.Lock()
+	delete(s.winners, key)
+	s.mu.Unlock()
+}
+
 // Resolve gathers playable trailer candidates across preferred and fallback providers,
-// respecting 30-minute cooldowns and quality ladder ranking. Static MP4 results are cached;
-// dynamic HLS (.m3u8) streams are NEVER cached persistently.
+// expanding DMM/FANZA HD ladders (hhb 1080p -> hmb 720p -> mhb -> dmb_w -> dm_w -> sm_w)
+// and rescuing defunct *.r18.com URLs onto live cc3001.dmm.co.jp.
 func (s *Service) Resolve(ctx context.Context, number, preferredProvider, preferredID string, skipProviders map[string]bool) ([]Candidate, error) {
 	normNum := strings.ToUpper(strings.TrimSpace(number))
 	cacheKey := fmt.Sprintf("tr:%s:%s:%s", normNum, strings.ToLower(preferredProvider), preferredID)
@@ -199,7 +241,6 @@ func (s *Service) Resolve(ctx context.Context, number, preferredProvider, prefer
 			return
 		}
 		if u := strings.TrimSpace(info.PreviewVideoURL); u != "" && !seenURL[u] {
-			seenURL[u] = true
 			t := "mp4"
 			if isHLSURL(u) {
 				t = "hls"
@@ -214,9 +255,9 @@ func (s *Service) Resolve(ctx context.Context, number, preferredProvider, prefer
 				Rank:     rank,
 				Referer:  info.Homepage,
 			}
-			// Auto-rescue dead *.r18.com URLs (commonly returned by JAV321) -> live cc3001.dmm.co.jp
-			// and expand DMM litevideo/freepv quality ladder (mhb_w -> dmb_w -> dm_w -> sm_w).
-			if expanded := s.expandDMMFreepv(baseCand); len(expanded) > 0 {
+			// Expand DMM / FANZA HD ladder (hhb 1080p -> hmb 720p -> mhb -> dmb -> dm -> sm)
+			// and rescue defunct *.r18.com URLs onto live cc3001.dmm.co.jp.
+			if expanded := s.expandDMM(baseCand); len(expanded) > 0 {
 				for _, ec := range expanded {
 					if !seenURL[ec.URL] {
 						seenURL[ec.URL] = true
@@ -224,6 +265,7 @@ func (s *Service) Resolve(ctx context.Context, number, preferredProvider, prefer
 					}
 				}
 			} else {
+				seenURL[u] = true
 				candidates = append(candidates, baseCand)
 			}
 		}
@@ -236,7 +278,7 @@ func (s *Service) Resolve(ctx context.Context, number, preferredProvider, prefer
 				URL:      u,
 				Type:     "hls",
 				Quality:  q,
-				Rank:     rank + 1, // prefer direct MP4 at same resolution for seekability
+				Rank:     rank + 1, // prefer direct MP4 at same resolution for instant Range seeking
 				Referer:  info.Homepage,
 			})
 		}
@@ -249,7 +291,7 @@ func (s *Service) Resolve(ctx context.Context, number, preferredProvider, prefer
 		}
 	}
 
-	// 2. If no candidates yet (or caller wants full fallback list), query search across all MetaTube providers.
+	// 2. If no candidates yet, search across all MetaTube providers.
 	if len(candidates) == 0 && normNum != "" {
 		parsed := parser.ParsePath(normNum+".mp4", parser.DefaultCleanerConfig())
 		hits, err := s.mt.SearchMovieWithFallback(ctx, parsed, normNum, "", "")
@@ -264,7 +306,7 @@ func (s *Service) Resolve(ctx context.Context, number, preferredProvider, prefer
 				if info, err := s.mt.GetMovieInfo(ctx, h.Provider, h.ID, true); err == nil {
 					addFromInfo(info)
 				}
-				if len(candidates) >= 4 {
+				if len(candidates) >= 6 {
 					break
 				}
 			}
@@ -293,8 +335,74 @@ func (s *Service) Resolve(ctx context.Context, number, preferredProvider, prefer
 	return candidates, nil
 }
 
-// ServeStream handles GET /api/v1/trailers/stream/{number} for Emby/Jellyfin .strm playback.
-// Supports 302 direct redirect, MP4 Range passthrough, HLS .m3u8 URL rewriting, and automatic fallback+cooldown.
+// probeBestCandidate concurrently tests MP4 candidates (Range: bytes=0-0) so multi-rung
+// quality ladders (hhb -> hmb -> mhb -> dmb_w) settle in ONE round-trip instead of sequential 404 waits!
+func (s *Service) probeBestCandidate(ctx context.Context, candidates []Candidate) (Candidate, bool) {
+	if len(candidates) == 0 {
+		return Candidate{}, false
+	}
+	if len(candidates) == 1 {
+		return candidates[0], true
+	}
+
+	s.mu.RLock()
+	hc := s.probeHTTP
+	s.mu.RUnlock()
+
+	maxProbe := len(candidates)
+	if maxProbe > 6 {
+		maxProbe = 6
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	okFlags := make([]bool, maxProbe)
+	var wg sync.WaitGroup
+	for i := 0; i < maxProbe; i++ {
+		c := candidates[i]
+		if c.Type == "hls" || isHLSURL(c.URL) {
+			okFlags[i] = true
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, cand Candidate) {
+			defer wg.Done()
+			req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, cand.URL, nil)
+			if err != nil {
+				return
+			}
+			req.Header.Set("Range", "bytes=0-0")
+			if cand.Referer != "" {
+				req.Header.Set("Referer", cand.Referer)
+			}
+			req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+			resp, err := hc.Do(req)
+			if err != nil {
+				return
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
+			resp.Body.Close()
+			ct := strings.ToLower(resp.Header.Get("Content-Type"))
+			if (resp.StatusCode == http.StatusPartialContent || resp.StatusCode == http.StatusOK) &&
+				!strings.Contains(ct, "text/html") {
+				okFlags[idx] = true
+			}
+		}(i, c)
+	}
+	wg.Wait()
+
+	// Pick the highest-ranked (lowest index) candidate that succeeded!
+	for i := 0; i < maxProbe; i++ {
+		if okFlags[i] {
+			return candidates[i], true
+		}
+	}
+	return Candidate{}, false
+}
+
+// ServeStream handles GET/HEAD /api/v1/trailers/stream/{number} for Emby/Jellyfin .strm playback.
+// Uses Verified Winner caching + parallel quality-ladder probing for instant first-frame & zero-lag Range seeks.
 func (s *Service) ServeStream(w http.ResponseWriter, r *http.Request, number, publicBaseURL string) {
 	provider := strings.TrimSpace(r.URL.Query().Get("provider"))
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
@@ -309,26 +417,64 @@ func (s *Service) ServeStream(w http.ResponseWriter, r *http.Request, number, pu
 		useProxy = true
 	}
 
+	winnerKey := fmt.Sprintf("win:%s:%s:%s", strings.ToUpper(strings.TrimSpace(number)), strings.ToLower(provider), id)
+
+	// Fast path: jump straight to cached verified highest-resolution winner (0 wasted 404 round-trips on seek!)
+	if win, ok := s.getWinner(winnerKey); ok {
+		if !useProxy && win.Type != "hls" {
+			http.Redirect(w, r, win.URL, http.StatusFound)
+			return
+		}
+		var err error
+		if win.Type == "hls" || isHLSURL(win.URL) {
+			err = s.proxyHLSPlaylist(w, r, win, publicBaseURL)
+		} else {
+			err = s.proxyMP4Stream(w, r, win)
+		}
+		if err == nil {
+			return
+		}
+		// Self-heal if cached winner expired or failed (e.g. tokenized FANZA URL rotated)
+		s.clearWinner(winnerKey)
+		s.mt.Resilience().ClearDomain("trailers")
+	}
+
 	candidates, err := s.Resolve(r.Context(), number, provider, id, nil)
 	if err != nil || len(candidates) == 0 {
 		http.Error(w, "no trailer found", http.StatusNotFound)
 		return
 	}
 
-	if !useProxy && candidates[0].Type != "hls" {
-		http.Redirect(w, r, candidates[0].URL, http.StatusFound)
+	// Parallel probe when multiple candidates exist so we lock onto the highest-res live URL in 1 RTT!
+	ordered := candidates
+	if len(candidates) > 1 {
+		if best, ok := s.probeBestCandidate(r.Context(), candidates); ok {
+			s.setWinner(winnerKey, best)
+			ordered = make([]Candidate, 0, len(candidates))
+			ordered = append(ordered, best)
+			for _, c := range candidates {
+				if c.URL != best.URL {
+					ordered = append(ordered, c)
+				}
+			}
+		}
+	}
+
+	if !useProxy && ordered[0].Type != "hls" {
+		http.Redirect(w, r, ordered[0].URL, http.StatusFound)
 		return
 	}
 
 	var lastErr error
 	failedProviders := map[string]bool{}
-	for _, cand := range candidates {
+	for _, cand := range ordered {
 		if cand.Type == "hls" || isHLSURL(cand.URL) {
 			err = s.proxyHLSPlaylist(w, r, cand, publicBaseURL)
 		} else {
 			err = s.proxyMP4Stream(w, r, cand)
 		}
 		if err == nil {
+			s.setWinner(winnerKey, cand)
 			return
 		}
 		lastErr = err
@@ -381,7 +527,11 @@ func (s *Service) proxyMP4Stream(w http.ResponseWriter, r *http.Request, cand Ca
 	if w.Header().Get("Content-Type") == "" {
 		w.Header().Set("Content-Type", "video/mp4")
 	}
+	if w.Header().Get("Accept-Ranges") == "" {
+		w.Header().Set("Accept-Ranges", "bytes")
+	}
 	w.Header().Set("X-MTT-Trailer-Source", cand.Provider)
+	w.Header().Set("X-MTT-Trailer-Quality", cand.Quality)
 	w.WriteHeader(resp.StatusCode)
 
 	if r.Method == http.MethodHead {
@@ -430,6 +580,7 @@ func (s *Service) proxyHLSPlaylist(w http.ResponseWriter, r *http.Request, cand 
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-MTT-Trailer-Source", cand.Provider)
+	w.Header().Set("X-MTT-Trailer-Quality", cand.Quality)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(rewritten))
 	return nil
@@ -462,7 +613,6 @@ func (s *Service) rewriteHLSManifest(manifest string, baseURL *url.URL, referer,
 			continue
 		}
 		if strings.HasPrefix(trimmed, "#") {
-			// Rewrite URI="..." inside #EXT-X-KEY / #EXT-X-MAP / #EXT-X-MEDIA
 			if strings.Contains(trimmed, `URI="`) {
 				line = reHLSURI.ReplaceAllStringFunc(line, func(m string) string {
 					sub := reHLSURI.FindStringSubmatch(m)
@@ -518,7 +668,6 @@ func (s *Service) ServeSegment(w http.ResponseWriter, r *http.Request, publicBas
 		return
 	}
 
-	// If this segment is a nested HLS sub-playlist, recursively rewrite it too.
 	if isHLSURL(targetURL) || strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "mpegurl") {
 		raw, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 		if err != nil {
@@ -576,7 +725,6 @@ func (s *Service) DownloadToFile(ctx context.Context, number, provider, id, dstM
 			if out, err := cmd.CombinedOutput(); err != nil {
 				_ = os.Remove(tmpOut)
 				lastErr = fmt.Errorf("ffmpeg HLS failed: %v (%s)", err, strings.TrimSpace(string(out)))
-				s.MarkCooldown(cand.Provider)
 				continue
 			}
 			if err := fsutil.MoveFile(tmpOut, dstMP4Path); err != nil {
@@ -598,13 +746,11 @@ func (s *Service) DownloadToFile(ctx context.Context, number, provider, id, dstM
 		resp, err := hc.Do(req)
 		if err != nil {
 			lastErr = err
-			s.MarkCooldown(cand.Provider)
 			continue
 		}
 		if resp.StatusCode >= 400 {
 			resp.Body.Close()
 			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
-			s.MarkCooldown(cand.Provider)
 			continue
 		}
 		tmpOut := filepath.Join(s.localTmpDir, fmt.Sprintf("trailer-%d.mp4", time.Now().UnixNano()))
@@ -620,7 +766,6 @@ func (s *Service) DownloadToFile(ctx context.Context, number, provider, id, dstM
 		if copyErr != nil || written < 4096 {
 			_ = os.Remove(tmpOut)
 			lastErr = fmt.Errorf("trailer download incomplete (%d bytes): %v", written, copyErr)
-			s.MarkCooldown(cand.Provider)
 			continue
 		}
 		if err := fsutil.MoveFile(tmpOut, dstMP4Path); err != nil {
@@ -647,32 +792,76 @@ func (s *Service) detectQuality(rawURL string) (string, int) {
 	return "default", len(order) * 2
 }
 
-var reDMMFreepv = regexp.MustCompile(`(?i)^https?://[^/]*(?:r18\.com|dmm\.co\.jp)(/litevideo/freepv/.+?)_(?:hhb_w|hhb|hmb_w|hmb|mhb_w|mhb|mmb_w|mmb|dmb_w|dmb|dm_w|dm|sm_w|sm)\.mp4(\?.*)?$`)
+var (
+	// Matches legacy /litevideo/freepv/... and defunct *.r18.com URLs
+	reDMMFreepv = regexp.MustCompile(`(?i)^https?://[^/]*(?:r18\.com|dmm\.co\.jp)(/litevideo/freepv/.+?)_(?:hhb_w|hhb|hmb_w|hmb|mhb_w|mhb|mmb_w|mmb|dmb_w|dmb|dm_w|dm|sm_w|sm)\.mp4(\?.*)?$`)
+	// Matches modern FANZA tokenized /pv/<token>/<cid>mhb.mp4 or <cid>_mhb_w.mp4
+	reDMMPV = regexp.MustCompile(`(?i)^(https?://[^/]*dmm\.co\.jp/pv/[^/]+/.+?)(_?)(hhb_w|hhb|hmb_w|hmb|mhb_w|mhb|mmb_w|mmb|dmb_w|dmb|dm_w|dm|sm_w|sm)\.mp4(\?.*)?$`)
+)
 
-// expandDMMFreepv rescues defunct *.r18.com URLs onto live https://cc3001.dmm.co.jp
-// and builds an ordered HD-to-SD fallback ladder (mhb_w -> dmb_w -> dm_w -> sm_w).
-func (s *Service) expandDMMFreepv(base Candidate) []Candidate {
-	m := reDMMFreepv.FindStringSubmatch(base.URL)
-	if len(m) < 2 {
-		return nil
+// expandDMM rescues defunct *.r18.com URLs onto live https://cc3001.dmm.co.jp and expands
+// DMM/FANZA quality ladders from 1080p (hhb) -> 720p (hmb) -> 576p/404p (mhb) -> dmb -> dm -> sm.
+func (s *Service) expandDMM(base Candidate) []Candidate {
+	// 1. Modern FANZA tokenized /pv/<token>/<cid><sep><tier>.mp4
+	if m := reDMMPV.FindStringSubmatch(base.URL); len(m) >= 4 {
+		prefix, sep, origTier := m[1], m[2], strings.ToLower(m[3])
+		// Already top-tier (hhb / hhb_w): keep as-is with zero extra probing overhead!
+		if origTier == "hhb" || origTier == "hhb_w" {
+			return []Candidate{{
+				Provider: base.Provider,
+				ID:       base.ID,
+				URL:      base.URL,
+				Type:     "mp4",
+				Quality:  origTier,
+				Rank:     0,
+				Referer:  "https://www.dmm.co.jp/",
+			}}
+		}
+		var tiers []string
+		if strings.HasSuffix(origTier, "_w") {
+			tiers = []string{"hhb_w", "hmb_w", "mhb_w", "dmb_w", "dm_w", "sm_w"}
+		} else {
+			tiers = []string{"hhb", "hmb", "mhb", "mmb", "dm", "sm"}
+		}
+		out := make([]Candidate, 0, len(tiers))
+		for _, tier := range tiers {
+			u := prefix + sep + tier + ".mp4"
+			q, rank := s.detectQuality(u)
+			out = append(out, Candidate{
+				Provider: base.Provider,
+				ID:       base.ID,
+				URL:      u,
+				Type:     "mp4",
+				Quality:  q,
+				Rank:     rank,
+				Referer:  "https://www.dmm.co.jp/",
+			})
+		}
+		return out
 	}
-	pathPrefix := m[1]
-	ladders := []string{"mhb_w", "dmb_w", "dm_w", "sm_w"}
-	out := make([]Candidate, 0, len(ladders))
-	for _, suf := range ladders {
-		u := "https://cc3001.dmm.co.jp" + pathPrefix + "_" + suf + ".mp4"
-		q, rank := s.detectQuality(u)
-		out = append(out, Candidate{
-			Provider: base.Provider,
-			ID:       base.ID,
-			URL:      u,
-			Type:     "mp4",
-			Quality:  q,
-			Rank:     rank,
-			Referer:  "https://www.dmm.co.jp/",
-		})
+
+	// 2. Legacy /litevideo/freepv/ (including defunct *.r18.com rescue!)
+	if m := reDMMFreepv.FindStringSubmatch(base.URL); len(m) >= 2 {
+		pathPrefix := m[1]
+		ladders := []string{"hhb_w", "hmb_w", "mhb_w", "dmb_w", "dm_w", "sm_w"}
+		out := make([]Candidate, 0, len(ladders))
+		for _, suf := range ladders {
+			u := "https://cc3001.dmm.co.jp" + pathPrefix + "_" + suf + ".mp4"
+			q, rank := s.detectQuality(u)
+			out = append(out, Candidate{
+				Provider: base.Provider,
+				ID:       base.ID,
+				URL:      u,
+				Type:     "mp4",
+				Quality:  q,
+				Rank:     rank,
+				Referer:  "https://www.dmm.co.jp/",
+			})
+		}
+		return out
 	}
-	return out
+
+	return nil
 }
 
 func isHLSURL(u string) bool {
@@ -680,27 +869,42 @@ func isHLSURL(u string) bool {
 	return strings.Contains(lower, ".m3u8")
 }
 
-// copyWithIdleTimeout copies bytes from src to dst and aborts only if no bytes arrive
-// for idleTimeout duration, preventing long HD trailer streams from being killed prematurely.
+// copyWithIdleTimeout streams bytes with a single background reader goroutine and 256KB chunks,
+// aborting only when no bytes arrive for idleTimeout (ideal for high-bitrate 4K/1080p trailers).
 func copyWithIdleTimeout(dst io.Writer, src io.Reader, idleTimeout time.Duration) (int64, error) {
 	if idleTimeout <= 0 {
-		return io.Copy(dst, src)
+		buf := make([]byte, 256*1024)
+		return io.CopyBuffer(dst, src, buf)
 	}
-	type readRes struct {
-		n   int
-		err error
+	type chunk struct {
+		data []byte
+		err  error
 	}
-	buf := make([]byte, 32*1024)
+	ch := make(chan chunk, 2)
+	done := make(chan struct{})
+	defer close(done)
+
+	go func() {
+		defer close(ch)
+		for {
+			buf := make([]byte, 256*1024)
+			n, err := src.Read(buf)
+			select {
+			case ch <- chunk{data: buf[:n], err: err}:
+			case <-done:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
 	var total int64
 	timer := time.NewTimer(idleTimeout)
 	defer timer.Stop()
 
 	for {
-		ch := make(chan readRes, 1)
-		go func() {
-			n, err := src.Read(buf)
-			ch <- readRes{n: n, err: err}
-		}()
 		if !timer.Stop() {
 			select {
 			case <-timer.C:
@@ -712,19 +916,22 @@ func copyWithIdleTimeout(dst io.Writer, src io.Reader, idleTimeout time.Duration
 		select {
 		case <-timer.C:
 			return total, errors.New("stream idle timeout")
-		case res := <-ch:
-			if res.n > 0 {
-				nw, werr := dst.Write(buf[:res.n])
+		case c, ok := <-ch:
+			if !ok {
+				return total, nil
+			}
+			if len(c.data) > 0 {
+				nw, werr := dst.Write(c.data)
 				total += int64(nw)
 				if werr != nil {
 					return total, werr
 				}
 			}
-			if res.err == io.EOF {
+			if c.err == io.EOF {
 				return total, nil
 			}
-			if res.err != nil {
-				return total, res.err
+			if c.err != nil {
+				return total, c.err
 			}
 		}
 	}

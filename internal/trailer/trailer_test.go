@@ -121,14 +121,22 @@ func TestTrailerMP4RangeHLSRewriteAndCooldown(t *testing.T) {
 		t.Fatalf("expected cooldown cleared")
 	}
 
-	// 6. Dead r18.com -> live cc3001.dmm.co.jp quality ladder rescue
-	rescued := svc.expandDMMFreepv(Candidate{
+	// 6. Dead r18.com -> live cc3001.dmm.co.jp 1080p->SD quality ladder rescue & FANZA /pv/ hhb upgrade
+	rescued := svc.expandDMM(Candidate{
 		Provider: "JAV321",
 		ID:       "ipx00177",
 		URL:      "http://awspv3001.r18.com/litevideo/freepv/i/ipx/ipx00177/ipx00177_dmb_w.mp4",
 	})
-	if len(rescued) < 3 || !strings.HasPrefix(rescued[0].URL, "https://cc3001.dmm.co.jp/litevideo/freepv/i/ipx/ipx00177/ipx00177_mhb_w.mp4") {
+	if len(rescued) < 4 || !strings.HasPrefix(rescued[0].URL, "https://cc3001.dmm.co.jp/litevideo/freepv/i/ipx/ipx00177/ipx00177_hhb_w.mp4") {
 		t.Fatalf("unexpected r18.com rescue candidates: %+v", rescued)
+	}
+	upgraded := svc.expandDMM(Candidate{
+		Provider: "FANZA",
+		ID:       "sone00400",
+		URL:      "https://tencc3001.dmm.co.jp/pv/TOK123/sone00400mhb.mp4",
+	})
+	if len(upgraded) < 3 || upgraded[0].URL != "https://tencc3001.dmm.co.jp/pv/TOK123/sone00400hhb.mp4" || upgraded[1].URL != "https://tencc3001.dmm.co.jp/pv/TOK123/sone00400hmb.mp4" {
+		t.Fatalf("unexpected FANZA /pv/ 1080p upgrade candidates: %+v", upgraded)
 	}
 
 	// 7. DownloadToFile MP4
