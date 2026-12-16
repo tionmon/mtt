@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -168,6 +169,15 @@ func (s *Service) Organize(ctx context.Context, req OrganizeRequest) (*OrganizeO
 		if err != nil {
 			return nil, fmt.Errorf("metatube search failed: %w", err)
 		}
+		if strings.TrimSpace(lib.ProviderFilter) == "" && len(hits) > 1 {
+			sort.SliceStable(hits, func(i, j int) bool {
+				pi, pj := organizerProviderRank(hits[i].Provider), organizerProviderRank(hits[j].Provider)
+				if pi != pj {
+					return pi < pj
+				}
+				return hits[i].Score > hits[j].Score
+			})
+		}
 		searchHits = hits
 		best := hits[0]
 		logf("matched %s:%s (%s) among %d hits", best.Provider, best.ID, best.Number, len(hits))
@@ -266,6 +276,8 @@ func (s *Service) Organize(ctx context.Context, req OrganizeRequest) (*OrganizeO
 		suffix = "-" + strings.Join(parsed.SuffixTags, "-")
 	}
 	tmplVars := map[string]string{
+		"letter":      parser.NumberInitialLetter(canonicalNumber),
+		"alpha":       parser.NumberAlphaLetter(canonicalNumber),
 		"provider":    info.Provider,
 		"id":          info.ID,
 		"number":      canonicalNumber,
@@ -701,31 +713,63 @@ func (s *Service) downloadStillsWithCrossSource(
 	hc := config.NewHTTPClient(rt.ProxyURL, 25*time.Second)
 
 	tryURLs := func(urls []string, referer string, existingHashes map[string]bool, startIdx int) int {
+		need := maxStills - startIdx
+		if need <= 0 {
+			return 0
+		}
+		var cands []string
+		for _, rawURL := range urls {
+			if len(cands) >= need+4 {
+				break
+			}
+			if !fsutil.IsPlaceholderImageURL(rawURL) {
+				cands = append(cands, rawURL)
+			}
+		}
+		if len(cands) == 0 {
+			return 0
+		}
+
+		type fetched struct {
+			data []byte
+			sha  string
+		}
+		fetchedList := make([]*fetched, len(cands))
+		sem := make(chan struct{}, 4)
+		var wg sync.WaitGroup
+		for i, u := range cands {
+			wg.Add(1)
+			go func(idx int, rawURL string) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				data, err := fetchRawURL(ctx, hc, rawURL, referer)
+				if err != nil {
+					return
+				}
+				meta, err := fsutil.InspectImage(data, 320, 180)
+				if err != nil {
+					return
+				}
+				fetchedList[idx] = &fetched{data: data, sha: meta.SHA256}
+			}(i, u)
+		}
+		wg.Wait()
+
 		saved := 0
 		extraDir := filepath.Join(metaDir, "extrafanart")
-		for _, rawURL := range urls {
+		for _, f := range fetchedList {
 			if startIdx+saved >= maxStills {
 				break
 			}
-			if fsutil.IsPlaceholderImageURL(rawURL) {
+			if f == nil || existingHashes[f.sha] {
 				continue
 			}
-			data, err := fetchRawURL(ctx, hc, rawURL, referer)
-			if err != nil {
-				continue
-			}
-			meta, err := fsutil.InspectImage(data, 320, 180)
-			if err != nil {
-				continue
-			}
-			if existingHashes[meta.SHA256] {
-				continue
-			}
-			existingHashes[meta.SHA256] = true
+			existingHashes[f.sha] = true
 			idx := startIdx + saved + 1
 			dst := filepath.Join(extraDir, fmt.Sprintf("fanart%d.jpg", idx))
 			unlock := s.locker.Lock(dst)
-			writeErr := fsutil.AtomicWriteFile(dst, data, s.localTmpDir)
+			writeErr := fsutil.AtomicWriteFile(dst, f.data, s.localTmpDir)
 			unlock()
 			if writeErr != nil {
 				continue
@@ -733,7 +777,7 @@ func (s *Service) downloadStillsWithCrossSource(
 			if writeEmbyBackdrops {
 				bd := filepath.Join(metaDir, fmt.Sprintf("backdrop%d.jpg", idx))
 				u2 := s.locker.Lock(bd)
-				_ = fsutil.AtomicWriteFile(bd, data, s.localTmpDir)
+				_ = fsutil.AtomicWriteFile(bd, f.data, s.localTmpDir)
 				u2()
 			}
 			saved++
@@ -1100,4 +1144,26 @@ func minInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+var organizerProviderPriority = map[string]int{
+	"FANZA":     1,
+	"MGS":       2,
+	"FC2":       3,
+	"SOD":       4,
+	"PRESTIGE":  5,
+	"JAV321":    6,
+	"JAVBUS":    7,
+	"JAVDB":     8,
+	"DUGA":      9,
+	"CARIBBEAN": 10,
+	"1PONDO":    11,
+	"HEYZO":     12,
+}
+
+func organizerProviderRank(provider string) int {
+	if r, ok := organizerProviderPriority[strings.ToUpper(strings.TrimSpace(provider))]; ok {
+		return r
+	}
+	return 99
 }

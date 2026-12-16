@@ -334,6 +334,7 @@ export function DashboardView({ apiKey, onToast }: { apiKey: string; onToast: (m
               onChange={(e) => setLogModule(e.target.value)}
             >
               <option value="">全部模块</option>
+              <option value="emby-relay">SYMEDIA 中继</option>
               <option value="gateway">网关刮削</option>
               <option value="mediaserver">Emby 联动</option>
               <option value="settings">系统设置</option>
@@ -358,7 +359,17 @@ export function DashboardView({ apiKey, onToast }: { apiKey: string; onToast: (m
             logs.map((l) => (
               <div key={l.id} className="py-1.5 flex items-start gap-2.5">
                 <span className="text-zinc-400 shrink-0">{new Date(l.created_at).toLocaleTimeString()}</span>
-                <Badge color={l.module === 'gateway' ? 'indigo' : l.module === 'mediaserver' ? 'green' : 'zinc'}>
+                <Badge
+                  color={
+                    l.module === 'emby-relay'
+                      ? 'sky'
+                      : l.module === 'gateway'
+                        ? 'indigo'
+                        : l.module === 'mediaserver'
+                          ? 'green'
+                          : 'zinc'
+                  }
+                >
                   {l.module}
                 </Badge>
                 <span className="text-zinc-800 dark:text-zinc-200 break-all">{l.message}</span>

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -289,7 +290,7 @@ func (s *Service) RefreshNow(ctx context.Context, paths []string) error {
 	if err != nil {
 		return err
 	}
-	hc := config.NewHTTPClient("", 15*time.Second)
+	hc := s.getEmbyClient()
 
 	// Prefer targeted path updates on Emby when paths are supplied
 	if strings.EqualFold(rt.MediaServerType, "emby") && len(paths) > 0 {
@@ -300,8 +301,18 @@ func (s *Service) RefreshNow(ctx context.Context, paths []string) error {
 		payload := struct {
 			Updates []updateItem `json:"Updates"`
 		}{}
+		seen := make(map[string]bool)
+		addPath := func(p string) {
+			p = strings.TrimSpace(p)
+			if p == "" || seen[p] {
+				return
+			}
+			seen[p] = true
+			payload.Updates = append(payload.Updates, updateItem{Path: p, UpdateType: "Created"})
+		}
 		for _, p := range paths {
-			payload.Updates = append(payload.Updates, updateItem{Path: p, UpdateType: "Modified"})
+			addPath(filepath.Dir(p))
+			addPath(p)
 		}
 		b, _ := json.Marshal(payload)
 		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, base+"/Library/Media/Updated", bytes.NewReader(b))
@@ -440,6 +451,33 @@ func (s *Service) BackfillMissingActorAvatars(ctx context.Context, limit int) (*
 	return res, nil
 }
 
+func (s *Service) fetchEmbyItem(ctx context.Context, itemID string) (*embyMovieItem, error) {
+	rt := s.getSettings()
+	base, key, err := requireServerConfig(rt)
+	if err != nil {
+		return nil, err
+	}
+	hc := s.getEmbyClient()
+	u := fmt.Sprintf("%s/Items?Ids=%s&Fields=ProviderIds,BackdropImageTags,Path,LocalTrailerCount", base, url.QueryEscape(itemID))
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	setAuthHeader(req, key)
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("fetch emby item HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		Items []embyMovieItem `json:"Items"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil || len(payload.Items) == 0 {
+		return nil, errors.New("emby item not found")
+	}
+	return &payload.Items[0], nil
+}
+
 // EnrichItemStills fetches high-res preview_images via MetaTube (with cross-source fallback)
 // and uploads them directly into Emby/Jellyfin as Backdrop index 1..N (preserving Backdrop 0 cover,
 // zero disk writes on read-only/STRM cloud mounts!).
@@ -452,26 +490,11 @@ func (s *Service) EnrichItemStills(ctx context.Context, itemID string, maxStills
 	if maxStills <= 0 || maxStills > 15 {
 		maxStills = 8
 	}
-
-	hc := s.getEmbyClient()
-	u := fmt.Sprintf("%s/Items?Ids=%s&Fields=ProviderIds,BackdropImageTags,Path", base, url.QueryEscape(itemID))
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	setAuthHeader(req, key)
-	resp, err := hc.Do(req)
+	it, err := s.fetchEmbyItem(ctx, itemID)
 	if err != nil {
 		return 0, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("fetch emby item HTTP %d", resp.StatusCode)
-	}
-	var payload struct {
-		Items []embyMovieItem `json:"Items"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil || len(payload.Items) == 0 {
-		return 0, errors.New("emby item not found")
-	}
-	return s.uploadStillsForEmbyItem(ctx, hc, base, key, payload.Items[0], maxStills, force)
+	return s.uploadStillsForEmbyItem(ctx, s.getEmbyClient(), base, key, *it, maxStills, force)
 }
 
 // EnrichLibraryStills sweeps Movies in Emby/Jellyfin that have <= 1 Backdrop and injects HD stills.
@@ -872,19 +895,33 @@ func (s *Service) HandleWebhook(body []byte) (event string, itemName string) {
 			return event, itemName
 		}
 
-		// 1. Immediately enrich new Emby movie with HD stills Backdrops (zero disk writes!)
+		// 1 & 2. Inspect the newly added Emby movie ONCE:
+		//   - Only upload stills if BackdropCount <= 1 (skips movies already organized by mtt with backdrop1..N.jpg!)
+		//   - Only schedule Generate Trailers if LocalTrailerCount == 0 (skips movies already organized with trailers/*.strm!)
 		if itemID != "" {
 			go func(id string) {
-				// Short pause so Emby finishes saving primary metadata before Backdrop/1..8 upload
 				time.Sleep(3 * time.Second)
-				ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
 				defer cancel()
-				_, _ = s.EnrichItemStills(ctx, id, 8, false)
+				it, err := s.fetchEmbyItem(ctx, id)
+				if err != nil {
+					// Fallback if fetch failed: attempt enrich + trailer pipeline safely
+					_, _ = s.EnrichItemStills(ctx, id, 8, false)
+					s.scheduleTrailerPipeline()
+					return
+				}
+				if len(it.BackdropImageTags) <= 1 {
+					if base, key, cErr := requireServerConfig(s.getSettings()); cErr == nil {
+						_, _ = s.uploadStillsForEmbyItem(ctx, s.getEmbyClient(), base, key, *it, 8, false)
+					}
+				}
+				if it.LocalTrailerCount == 0 && strings.TrimSpace(it.ProviderIds["TrailerUrl"]) != "" {
+					s.scheduleTrailerPipeline()
+				}
 			}(itemID)
+		} else {
+			s.scheduleTrailerPipeline()
 		}
-
-		// 2. Schedule debounced MetaTube "Generate Trailers" + Emby Library Refresh (1 batch run per burst!)
-		s.scheduleTrailerPipeline()
 
 		// 3. If configured, also backfill missing actor portraits
 		if s.getSettings().MediaServerAutoActorSync {

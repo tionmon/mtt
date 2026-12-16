@@ -679,7 +679,35 @@ func sanitizeXMLText(s string) string {
 
 // ---------- Path Template Renderer ----------
 
-// RenderTemplatePath renders slash-separated templates like "{first_actor}/{series}/{number}/{number}",
+// NumberInitialLetter returns the A-Z uppercase initial of a canonical number,
+// "0-9" for digit-leading numbers (e.g. 300MIUM-1307, 032517-505), or "#" otherwise.
+func NumberInitialLetter(number string) string {
+	s := strings.ToUpper(strings.TrimSpace(number))
+	for _, r := range s {
+		if r >= 'A' && r <= 'Z' {
+			return string(r)
+		}
+		if r >= '0' && r <= '9' {
+			return "0-9"
+		}
+		break
+	}
+	return "#"
+}
+
+// NumberAlphaLetter returns the first ASCII letter A-Z anywhere in a number (e.g. 300MIUM-1307 -> "M"),
+// falling back to "0-9" when the number contains no letters.
+func NumberAlphaLetter(number string) string {
+	s := strings.ToUpper(strings.TrimSpace(number))
+	for _, r := range s {
+		if r >= 'A' && r <= 'Z' {
+			return string(r)
+		}
+	}
+	return "0-9"
+}
+
+// RenderTemplatePath renders slash-separated templates like "{letter}/{number}/{number}",
 // automatically collapsing empty variable segments and safely truncating segments > 220 bytes
 // while preserving number/suffix/part markers.
 func RenderTemplatePath(tmpl string, vars map[string]string, suffix string, partIndex int) (relDir string, fileStem string) {

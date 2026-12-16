@@ -130,12 +130,12 @@ export default function App() {
 
   const coreNav: { id: Page; label: string; icon: any }[] = [
     { id: 'dashboard', label: '网关与概览', icon: LayoutDashboard },
+    { id: 'libraries', label: '媒体库 & 中继', icon: FolderCog },
     { id: 'tasks', label: '任务与日志', icon: Activity },
     { id: 'settings', label: '系统设置', icon: Settings },
   ]
 
   const localNav: { id: Page; label: string; icon: any }[] = [
-    { id: 'libraries', label: '媒体库 & 清洗', icon: FolderCog },
     { id: 'media', label: '媒体与裁剪', icon: Film },
     { id: 'wash', label: '洗版与回收站', icon: Recycle },
     { id: 'subtitles', label: '三源字幕', icon: Subtitles },
@@ -202,7 +202,7 @@ export default function App() {
             onClick={() => setShowLocalTools(!showLocalTools)}
             className="mt-0 lg:mt-2 flex items-center justify-between gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-semibold text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-900 whitespace-nowrap transition"
           >
-            <span>本地整理工具 ({localNav.length})</span>
+            <span>进阶管理 ({localNav.length})</span>
             {showLocalTools ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
           </button>
 

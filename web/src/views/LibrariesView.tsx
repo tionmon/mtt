@@ -8,10 +8,10 @@ const emptyLib = (): Partial<Library> => ({
   source_dir: '',
   target_dir: '',
   metadata_dir: '',
-  organize_mode: 'hardlink',
-  watch_mode: 'poll',
+  organize_mode: 'strm',
+  watch_mode: 'off',
   poll_interval_sec: 30,
-  naming_template: '{first_actor}/{number}/{number}',
+  naming_template: '{letter}/{number}/{number}',
   min_video_size_mb: 50,
   trailer_mode: 'dynamic_strm',
   write_emby_backdrops: true,
@@ -103,8 +103,8 @@ export function LibrariesView({ onToast }: { onToast: (msg: string) => void }) {
   return (
     <div className="space-y-5">
       <Card
-        title="媒体库管理"
-        subtitle="支持硬链接/软链接/移动/复制/原地/STRM 6 种模式、独立元数据目录、预告片与剧照补全"
+        title="媒体库管理 & SYMEDIA 扫库中继"
+        subtitle="每个启用媒体库的源目录 (目录 A) 会自动通过 /emby/* 兼容接口暴露给 SYMEDIA；收到扫库请求后立即整理刮削到目标目录 (目录 B) 并定向刷新真 Emby"
         action={
           <Btn variant="primary" size="sm" onClick={() => setEditing(emptyLib())}>
             <FolderPlus className="w-3.5 h-3.5" /> 新建媒体库
@@ -182,7 +182,9 @@ export function LibrariesView({ onToast }: { onToast: (msg: string) => void }) {
             <Field label="源目录 (SourceDir)"><Input value={editing.source_dir || ''} onChange={(e) => setEditing({ ...editing, source_dir: e.target.value })} placeholder="/downloads/av" /></Field>
             <Field label="目标目录 (TargetDir)"><Input value={editing.target_dir || ''} onChange={(e) => setEditing({ ...editing, target_dir: e.target.value })} placeholder="/media/av" /></Field>
             <Field label="独立元数据目录 (可选)" hint="留空与视频同目录"><Input value={editing.metadata_dir || ''} onChange={(e) => setEditing({ ...editing, metadata_dir: e.target.value })} placeholder="可留空" /></Field>
-            <Field label="命名模板" hint="{first_actor}/{number}/{number}"><Input value={editing.naming_template || ''} onChange={(e) => setEditing({ ...editing, naming_template: e.target.value })} /></Field>
+            <Field label="命名模板" hint="{letter} 首字母 · {number} 番号 · {first_actor} · {title}">
+              <Input value={editing.naming_template || ''} onChange={(e) => setEditing({ ...editing, naming_template: e.target.value })} placeholder="{letter}/{number}/{number}" />
+            </Field>
             <Field label="预告片策略">
               <Select value={editing.trailer_mode || 'dynamic_strm'} onChange={(e) => setEditing({ ...editing, trailer_mode: e.target.value })}>
                 <option value="dynamic_strm">dynamic_strm (动态签名直链·推荐)</option>

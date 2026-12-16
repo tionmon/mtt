@@ -162,6 +162,24 @@ func TestNumbersMatchAndTemplateFolding(t *testing.T) {
 		t.Fatalf("got relDir=%q stem=%q, want %q / SSIS-001-C-cd2", relDir, stem, wantDir)
 	}
 
+	// Initial letter template {letter}/{number}/{number}
+	if got := NumberInitialLetter("SONE-400"); got != "S" {
+		t.Fatalf("NumberInitialLetter(SONE-400) = %q, want S", got)
+	}
+	if got := NumberInitialLetter("300MIUM-1307"); got != "0-9" {
+		t.Fatalf("NumberInitialLetter(300MIUM-1307) = %q, want 0-9", got)
+	}
+	if got := NumberAlphaLetter("300MIUM-1307"); got != "M" {
+		t.Fatalf("NumberAlphaLetter(300MIUM-1307) = %q, want M", got)
+	}
+	lDir, lStem := RenderTemplatePath("{letter}/{number}/{number}", map[string]string{
+		"letter": NumberInitialLetter("SONE-400"),
+		"number": "SONE-400",
+	}, "", 0)
+	if lDir != filepath.Join("S", "SONE-400") || lStem != "SONE-400" {
+		t.Fatalf("got %q / %q, want S/SONE-400 / SONE-400", lDir, lStem)
+	}
+
 	// STRM exempt from min size, empty STRM rejected
 	tmp := t.TempDir()
 	okStrm := filepath.Join(tmp, "SSIS-001.strm")

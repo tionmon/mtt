@@ -194,6 +194,9 @@ func (s *Server) registerRoutes() {
 	// MetaTube-compatible enhanced gateway (/v1/* and /gateway/v1/*) for Emby/Jellyfin MetaTube plugins
 	s.registerGatewayRoutes()
 
+	// Emby-compatible scan relay (/emby/*) for SYMEDIA / MoviePilot / AutoSymlink STRM pipelines
+	s.registerEmbyRelayRoutes()
+
 	// Embedded WebUI SPA fallback (with JSON content negotiation & ?redirect=Provider:ID for MetaTube Emby links)
 	spa := spaHandler()
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

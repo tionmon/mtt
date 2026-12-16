@@ -127,12 +127,50 @@ func (s *Service) Reload() error {
 
 // ScanLibrary walks lib.SourceDir once, honoring exclude_dirs, junk filter, and dryRun.
 func (s *Service) ScanLibrary(lib *db.Library, dryRun bool) ([]*db.Task, error) {
+	return s.ScanPath(lib, lib.SourceDir, dryRun)
+}
+
+// ScanPath walks targetPath (either lib.SourceDir, a specific subfolder inside it, or a single file)
+// and enqueues unorganized video/STRM candidates. Safely skips trailers/, extras/, extrafanart/,
+// hidden directories, *-trailer.strm files, and already-processed fingerprints.
+func (s *Service) ScanPath(lib *db.Library, targetPath string, dryRun bool) ([]*db.Task, error) {
 	if err := ValidateLibraryPaths(lib); err != nil {
 		return nil, err
 	}
 	if !isMountReady(lib.SourceDir) {
 		return nil, fmt.Errorf("source directory %q is unavailable or mount not ready", lib.SourceDir)
 	}
+	root := strings.TrimSpace(targetPath)
+	if root == "" {
+		root = lib.SourceDir
+	}
+	absSrc, err := filepath.Abs(filepath.Clean(lib.SourceDir))
+	if err != nil {
+		return nil, err
+	}
+	absTarget, err := filepath.Abs(filepath.Clean(root))
+	if err != nil {
+		return nil, err
+	}
+	rel, err := filepath.Rel(absSrc, absTarget)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		return nil, fmt.Errorf("scan target %q is outside library source_dir %q", absTarget, absSrc)
+	}
+	if _, err := os.Stat(absTarget); err != nil {
+		// If a specific file was just deleted or moved, fall back gracefully to parent if inside SourceDir
+		parent := filepath.Dir(absTarget)
+		pRel, pErr := filepath.Rel(absSrc, parent)
+		if pErr == nil && !strings.HasPrefix(pRel, "..") {
+			if _, stErr := os.Stat(parent); stErr == nil {
+				absTarget = parent
+			} else {
+				return []*db.Task{}, nil
+			}
+		} else {
+			return []*db.Task{}, nil
+		}
+	}
+
 	rt := s.getSettings()
 	cleanerCfg := parser.CleanerConfig{
 		Words:          rt.CleanerWords,
@@ -142,21 +180,24 @@ func (s *Service) ScanLibrary(lib *db.Library, dryRun bool) ([]*db.Task, error) 
 	}
 
 	var candidates []string
-	err := filepath.WalkDir(lib.SourceDir, func(path string, d os.DirEntry, err error) error {
+	err = filepath.WalkDir(absTarget, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
 		name := d.Name()
+		lowerName := strings.ToLower(name)
 		if d.IsDir() {
-			if name == ".mtt-trash" || strings.HasPrefix(name, ".") && path != lib.SourceDir {
-				return filepath.SkipDir
+			if path != absSrc {
+				if lowerName == ".mtt-trash" || lowerName == "trailers" || lowerName == "extrafanart" || lowerName == "extras" || strings.HasPrefix(name, ".") {
+					return filepath.SkipDir
+				}
 			}
 			if isExcludedDir(path, lib.ExcludeDirs) {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if isTempDownloadFile(name) {
+		if isTempDownloadFile(name) || isTrailerSidecarFile(lowerName) {
 			return nil
 		}
 		fi, err := d.Info()
@@ -183,6 +224,12 @@ func (s *Service) ScanLibrary(lib *db.Library, dryRun bool) ([]*db.Task, error) 
 		return []*db.Task{}, nil
 	}
 	return s.sched.EnqueueBatch(lib.ID, candidates, dryRun)
+}
+
+func isTrailerSidecarFile(lowerName string) bool {
+	ext := filepath.Ext(lowerName)
+	stem := strings.TrimSuffix(lowerName, ext)
+	return strings.HasSuffix(stem, "-trailer") || strings.HasSuffix(stem, "_trailer") || stem == "trailer"
 }
 
 func (s *Service) runPoll(ctx context.Context, lib db.Library) {
