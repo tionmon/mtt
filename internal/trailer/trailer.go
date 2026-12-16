@@ -205,7 +205,7 @@ func (s *Service) Resolve(ctx context.Context, number, preferredProvider, prefer
 				t = "hls"
 			}
 			q, rank := s.detectQuality(u)
-			candidates = append(candidates, Candidate{
+			baseCand := Candidate{
 				Provider: info.Provider,
 				ID:       info.ID,
 				URL:      u,
@@ -213,7 +213,19 @@ func (s *Service) Resolve(ctx context.Context, number, preferredProvider, prefer
 				Quality:  q,
 				Rank:     rank,
 				Referer:  info.Homepage,
-			})
+			}
+			// Auto-rescue dead *.r18.com URLs (commonly returned by JAV321) -> live cc3001.dmm.co.jp
+			// and expand DMM litevideo/freepv quality ladder (mhb_w -> dmb_w -> dm_w -> sm_w).
+			if expanded := s.expandDMMFreepv(baseCand); len(expanded) > 0 {
+				for _, ec := range expanded {
+					if !seenURL[ec.URL] {
+						seenURL[ec.URL] = true
+						candidates = append(candidates, ec)
+					}
+				}
+			} else {
+				candidates = append(candidates, baseCand)
+			}
 		}
 		if u := strings.TrimSpace(info.PreviewVideoHLSURL); u != "" && !seenURL[u] {
 			seenURL[u] = true
@@ -309,6 +321,7 @@ func (s *Service) ServeStream(w http.ResponseWriter, r *http.Request, number, pu
 	}
 
 	var lastErr error
+	failedProviders := map[string]bool{}
 	for _, cand := range candidates {
 		if cand.Type == "hls" || isHLSURL(cand.URL) {
 			err = s.proxyHLSPlaylist(w, r, cand, publicBaseURL)
@@ -319,8 +332,10 @@ func (s *Service) ServeStream(w http.ResponseWriter, r *http.Request, number, pu
 			return
 		}
 		lastErr = err
-		// Mark regional/failing provider into cooldown and try next candidate.
-		s.MarkCooldown(cand.Provider)
+		failedProviders[cand.Provider] = true
+	}
+	for prov := range failedProviders {
+		s.MarkCooldown(prov)
 	}
 
 	msg := "all trailer sources failed"
@@ -630,6 +645,34 @@ func (s *Service) detectQuality(rawURL string) (string, int) {
 		}
 	}
 	return "default", len(order) * 2
+}
+
+var reDMMFreepv = regexp.MustCompile(`(?i)^https?://[^/]*(?:r18\.com|dmm\.co\.jp)(/litevideo/freepv/.+?)_(?:hhb_w|hhb|hmb_w|hmb|mhb_w|mhb|mmb_w|mmb|dmb_w|dmb|dm_w|dm|sm_w|sm)\.mp4(\?.*)?$`)
+
+// expandDMMFreepv rescues defunct *.r18.com URLs onto live https://cc3001.dmm.co.jp
+// and builds an ordered HD-to-SD fallback ladder (mhb_w -> dmb_w -> dm_w -> sm_w).
+func (s *Service) expandDMMFreepv(base Candidate) []Candidate {
+	m := reDMMFreepv.FindStringSubmatch(base.URL)
+	if len(m) < 2 {
+		return nil
+	}
+	pathPrefix := m[1]
+	ladders := []string{"mhb_w", "dmb_w", "dm_w", "sm_w"}
+	out := make([]Candidate, 0, len(ladders))
+	for _, suf := range ladders {
+		u := "https://cc3001.dmm.co.jp" + pathPrefix + "_" + suf + ".mp4"
+		q, rank := s.detectQuality(u)
+		out = append(out, Candidate{
+			Provider: base.Provider,
+			ID:       base.ID,
+			URL:      u,
+			Type:     "mp4",
+			Quality:  q,
+			Rank:     rank,
+			Referer:  "https://www.dmm.co.jp/",
+		})
+	}
+	return out
 }
 
 func isHLSURL(u string) bool {

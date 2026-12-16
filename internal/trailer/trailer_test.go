@@ -121,7 +121,17 @@ func TestTrailerMP4RangeHLSRewriteAndCooldown(t *testing.T) {
 		t.Fatalf("expected cooldown cleared")
 	}
 
-	// 6. DownloadToFile MP4
+	// 6. Dead r18.com -> live cc3001.dmm.co.jp quality ladder rescue
+	rescued := svc.expandDMMFreepv(Candidate{
+		Provider: "JAV321",
+		ID:       "ipx00177",
+		URL:      "http://awspv3001.r18.com/litevideo/freepv/i/ipx/ipx00177/ipx00177_dmb_w.mp4",
+	})
+	if len(rescued) < 3 || !strings.HasPrefix(rescued[0].URL, "https://cc3001.dmm.co.jp/litevideo/freepv/i/ipx/ipx00177/ipx00177_mhb_w.mp4") {
+		t.Fatalf("unexpected r18.com rescue candidates: %+v", rescued)
+	}
+
+	// 7. DownloadToFile MP4
 	dstMP4 := filepath.Join(tmp, "out", "SSIS-001-trailer.mp4")
 	cand, err := svc.DownloadToFile(context.Background(), "SSIS-001", "FANZA", "ssis00001", dstMP4)
 	if err != nil {
