@@ -15,6 +15,7 @@ import (
 // environment variables, and optional YAML file.
 type Bootstrap struct {
 	ListenAddr      string   `yaml:"listen_addr"`
+	WebUIListenAddr string   `yaml:"webui_listen_addr"`
 	DataDir         string   `yaml:"data_dir"`
 	AllowedRoots    []string `yaml:"allowed_roots"`
 	PublicBaseURL   string   `yaml:"public_base_url"`
@@ -130,6 +131,11 @@ func LoadBootstrap(configPath string) (*Bootstrap, error) {
 
 	if v := strings.TrimSpace(os.Getenv("MTT_LISTEN")); v != "" {
 		cfg.ListenAddr = v
+	}
+	if v := strings.TrimSpace(os.Getenv("MTT_WEBUI_LISTEN")); v != "" {
+		cfg.WebUIListenAddr = v
+	} else if v := strings.TrimSpace(os.Getenv("MTT_WEBUI_ADDR")); v != "" {
+		cfg.WebUIListenAddr = v
 	}
 	if v := strings.TrimSpace(os.Getenv("MTT_DATA_DIR")); v != "" {
 		cfg.DataDir = v
@@ -321,6 +327,16 @@ func splitNonEmpty(s, sep string) []string {
 func parseBool(v string) bool {
 	switch strings.ToLower(strings.TrimSpace(v)) {
 	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsWebUIDisabled returns true when the optional WebUI listen address is unset or explicitly disabled.
+func IsWebUIDisabled(addr string) bool {
+	switch strings.ToLower(strings.TrimSpace(addr)) {
+	case "", "0", "off", "false", "none", "disabled":
 		return true
 	default:
 		return false

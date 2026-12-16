@@ -19,6 +19,7 @@ import (
 	"github.com/mtt-project/mtt/internal/crop"
 	"github.com/mtt-project/mtt/internal/db"
 	"github.com/mtt-project/mtt/internal/fsutil"
+	"github.com/mtt-project/mtt/internal/gateway"
 	mediaserver "github.com/mtt-project/mtt/internal/integration/media_server"
 	"github.com/mtt-project/mtt/internal/integration/notify"
 	"github.com/mtt-project/mtt/internal/integration/qbittorrent"
@@ -35,7 +36,7 @@ import (
 	"github.com/mtt-project/mtt/internal/watcher"
 )
 
-const AppVersion = "0.1.0"
+const AppVersion = gateway.AppVersion
 
 type Deps struct {
 	Bootstrap   *config.Bootstrap
@@ -65,11 +66,13 @@ type Deps struct {
 
 type Server struct {
 	d   Deps
+	gw  *gateway.Handler
 	mux *http.ServeMux
 }
 
 func New(d Deps) *Server {
 	s := &Server{d: d, mux: http.NewServeMux()}
+	s.initGateway()
 	s.registerRoutes()
 	return s
 }
@@ -86,16 +89,14 @@ func (s *Server) getSettings() *config.RuntimeSettings {
 
 func (s *Server) registerRoutes() {
 	// --- Unauthenticated public routes ---
-	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	s.mux.HandleFunc("GET /healthz", s.gw.HandleHealthz)
 	s.mux.HandleFunc("GET /api/v1/auth/status", s.handleAuthStatus)
 	s.mux.HandleFunc("POST /api/v1/auth/setup", s.handleAuthSetup)
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleAuthLogin)
 	s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleAuthLogout)
 
 	// --- HMAC-verified trailer endpoints (Emby/Jellyfin .strm native access) ---
-	s.mux.HandleFunc("GET /api/v1/trailers/stream/{number}", s.handleTrailerStream)
-	s.mux.HandleFunc("HEAD /api/v1/trailers/stream/{number}", s.handleTrailerStream)
-	s.mux.HandleFunc("GET /api/v1/trailers/segment", s.handleTrailerSegment)
+	s.gw.RegisterTrailerRoutes(s.mux)
 
 	// --- Authenticated API routes ---
 	auth := s.requireAuth
@@ -167,7 +168,7 @@ func (s *Server) registerRoutes() {
 	// Integrations & Bridge
 	s.mux.HandleFunc("POST /api/v1/webhooks/qbittorrent", auth(s.handleQBWebhook))
 	s.mux.HandleFunc("POST /api/v1/qbittorrent/poll", auth(s.handleQBPoll))
-	s.mux.HandleFunc("POST /api/v1/webhooks/mediaserver", auth(s.handleMediaServerWebhook))
+	s.mux.HandleFunc("POST /api/v1/webhooks/mediaserver", auth(s.gw.HandleMediaServerWebhook))
 	s.mux.HandleFunc("POST /api/v1/mediaserver/refresh", auth(s.handleMediaServerRefresh))
 	s.mux.HandleFunc("POST /api/v1/mediaserver/actors/backfill", auth(s.handleActorBackfill))
 	s.mux.HandleFunc("POST /api/v1/mediaserver/enrich", auth(s.handleMediaServerEnrich))
@@ -195,22 +196,15 @@ func (s *Server) registerRoutes() {
 	// Embedded WebUI SPA fallback (with JSON content negotiation & ?redirect=Provider:ID for MetaTube Emby links)
 	spa := spaHandler()
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if s.gw.TryHandleRootRedirect(w, r) {
+			return
+		}
 		if r.URL.Path == "/" && r.Method == http.MethodGet {
-			if redir := strings.TrimSpace(r.URL.Query().Get("redirect")); redir != "" {
-				if parts := strings.SplitN(redir, ":", 2); len(parts) == 2 {
-					ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-					defer cancel()
-					if info, err := s.d.MetaTube.GetMovieInfo(ctx, parts[0], parts[1], true); err == nil && info.Homepage != "" {
-						http.Redirect(w, r, info.Homepage, http.StatusFound)
-						return
-					}
-				}
-			}
 			accept := strings.ToLower(r.Header.Get("Accept"))
 			ua := strings.ToLower(r.Header.Get("User-Agent"))
 			if (strings.Contains(accept, "application/json") && !strings.Contains(accept, "text/html")) ||
 				strings.Contains(ua, "emby") || strings.Contains(ua, "jellyfin") || strings.Contains(ua, "metatube") {
-				s.handleGatewayRoot(w, r)
+				s.gw.HandleGatewayRoot(w, r)
 				return
 			}
 		}
@@ -240,15 +234,7 @@ func (s *Server) corsAndRecover(next http.Handler) http.Handler {
 	})
 }
 
-// ---------- Health & Auth Handlers ----------
-
-func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":  "ok",
-		"app":     "mtt",
-		"version": AppVersion,
-	})
-}
+// ---------- Auth Handlers ----------
 
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	ok, user := s.d.Auth.IsAuthenticated(r)
@@ -257,6 +243,7 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		"authenticated": ok,
 		"username":      user,
 		"auth_disabled": s.d.Bootstrap.AuthDisabled,
+		"edition":       "plus",
 		"version":       AppVersion,
 	}
 	if ok {
@@ -1072,26 +1059,6 @@ func (s *Server) handleTrailerResolve(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"candidates": cands, "signed_stream_url": signedURL})
 }
 
-func (s *Server) handleTrailerStream(w http.ResponseWriter, r *http.Request) {
-	num := strings.TrimSpace(r.PathValue("number"))
-	prov := strings.TrimSpace(r.URL.Query().Get("provider"))
-	id := strings.TrimSpace(r.URL.Query().Get("id"))
-	sig := strings.TrimSpace(r.URL.Query().Get("sig"))
-
-	// Allow either valid HMAC signature (Emby .strm) OR authenticated WebUI session!
-	authed, _ := s.d.Auth.IsAuthenticated(r)
-	sigPayload := "stream|" + strings.ToUpper(num) + "|" + prov + "|" + id
-	if !authed && !s.d.Trailers.Verify(sigPayload, sig) {
-		http.Error(w, "invalid trailer signature", http.StatusForbidden)
-		return
-	}
-	s.d.Trailers.ServeStream(w, r, num, s.getSettings().PublicBaseURL)
-}
-
-func (s *Server) handleTrailerSegment(w http.ResponseWriter, r *http.Request) {
-	s.d.Trailers.ServeSegment(w, r, s.getSettings().PublicBaseURL)
-}
-
 func (s *Server) handleGetCooldowns(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, s.d.Trailers.CooldownSnapshot())
 }
@@ -1256,24 +1223,6 @@ func (s *Server) handleQBPoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"enqueued": n})
-}
-
-func (s *Server) handleMediaServerWebhook(w http.ResponseWriter, r *http.Request) {
-	var raw []byte
-	ct := strings.ToLower(r.Header.Get("Content-Type"))
-	if strings.HasPrefix(ct, "multipart/form-data") {
-		if err := r.ParseMultipartForm(4 << 20); err == nil {
-			if dataStr := r.FormValue("data"); dataStr != "" {
-				raw = []byte(dataStr)
-			}
-		}
-	}
-	if len(raw) == 0 {
-		raw, _ = io.ReadAll(io.LimitReader(r.Body, 2*1024*1024))
-	}
-	ev, name := s.d.MediaServer.HandleWebhook(raw)
-	s.d.Store.AddEventLog("mediaserver", "info", fmt.Sprintf("webhook received: event=%s item=%s", ev, name), nil)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "event": ev, "item": name})
 }
 
 func (s *Server) handleMediaServerRefresh(w http.ResponseWriter, r *http.Request) {

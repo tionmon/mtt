@@ -3,7 +3,10 @@ export interface AuthStatus {
   authenticated: boolean
   username: string
   auth_disabled: boolean
+  edition?: 'plus' | 'lite'
   version: string
+  gateway_addr?: string
+  webui_addr?: string
   api_key?: string
 }
 

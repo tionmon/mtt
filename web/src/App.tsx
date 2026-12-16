@@ -140,7 +140,10 @@ export default function App() {
           <div className="flex items-center gap-2">
             <div className="w-7 h-7 rounded-lg bg-indigo-600 text-white font-mono font-bold text-xs flex items-center justify-center">mtt</div>
             <div>
-              <div className="text-sm font-semibold leading-none">mtt</div>
+              <div className="flex items-center gap-1.5">
+                <span className="text-sm font-semibold leading-none">mtt</span>
+                <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-600 dark:text-indigo-300 leading-none">Plus</span>
+              </div>
               <div className="text-[10px] text-zinc-400 font-mono mt-0.5">v{auth.version}</div>
             </div>
           </div>

@@ -38,7 +38,7 @@ func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "version", "--version", "-v":
-			fmt.Printf("mtt %s\n", server.AppVersion)
+			fmt.Printf("mtt plus %s\n", server.AppVersion)
 			return
 		case "healthcheck":
 			runHealthcheck(os.Args[2:])
@@ -321,10 +321,10 @@ func runServe(args []string) {
 		sched.Stop()
 	}()
 
-	log.Printf("[mtt] v%s listening on %s (data=%s, metatube=%s)", server.AppVersion, boot.ListenAddr, boot.DataDir, rt.MetaTubeURL)
-	store.AddEventLog("system", "info", fmt.Sprintf("mtt v%s started on %s", server.AppVersion, boot.ListenAddr), nil)
+	log.Printf("[mtt-plus] v%s listening on %s (data=%s, metatube=%s)", server.AppVersion, boot.ListenAddr, boot.DataDir, rt.MetaTubeURL)
+	store.AddEventLog("system", "info", fmt.Sprintf("mtt-plus v%s started on %s", server.AppVersion, boot.ListenAddr), nil)
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("http server error: %v", err)
 	}
-	log.Printf("[mtt] shutdown complete")
+	log.Printf("[mtt-plus] shutdown complete")
 }

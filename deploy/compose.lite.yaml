@@ -1,0 +1,46 @@
+# mtt Lite — 纯 Emby/Jellyfin MetaTube 增强后端（无本地媒体库/整理/洗版，极简低占用）
+# 默认仅暴露 9300 纯后端网关端口（不开放 WebUI）；需要临时打开管理界面时，只需取消 9301 端口映射注释即可。
+services:
+  metatube:
+    image: ghcr.io/metatube-community/metatube-server:latest
+    container_name: metatube-server
+    restart: unless-stopped
+    command: ["-dsn", "/config/metatube.db", "-port", "8080", "-token", "${METATUBE_TOKEN:-change-me-token}"]
+    environment:
+      - TZ=Asia/Shanghai
+      - HTTP_PROXY=${PROXY_URL:-}
+      - HTTPS_PROXY=${PROXY_URL:-}
+    volumes:
+      - ./metatube-data:/config
+
+  mtt-lite:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.lite
+    image: ghcr.io/mtt-project/mtt:lite
+    container_name: mtt-lite
+    restart: unless-stopped
+    depends_on:
+      - metatube
+    environment:
+      - TZ=Asia/Shanghai
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - UMASK=${UMASK:-022}
+      - MTT_LISTEN=:9300
+      # 设为 off 可连容器内部 9301 监听也一并关闭；保留 :9301 则映射端口即开即用
+      - MTT_WEBUI_LISTEN=${MTT_WEBUI_LISTEN:-:9301}
+      - MTT_DATA_DIR=/data
+      - MTT_SERVER_URL=http://metatube:8080
+      - MTT_SERVER_TOKEN=${METATUBE_TOKEN:-change-me-token}
+      - MTT_PUBLIC_BASE_URL=${MTT_PUBLIC_BASE_URL:-http://127.0.0.1:9300}
+      - HTTP_PROXY=${PROXY_URL:-}
+      - HTTPS_PROXY=${PROXY_URL:-}
+    volumes:
+      # Lite 版无需挂载任何视频或下载目录，仅需 /data 保存配置与缓存
+      - ./mtt-data:/data
+    ports:
+      # Emby MetaTube 网关 + 高清预告片流代理 + Emby Webhook（纯无头接口，不提供 WebUI）
+      - "9300:9300"
+      # 需要打开 Lite 极简 WebUI 时，取消下面这行端口映射并执行 docker compose up -d 即可访问 http://<宿主机>:9301
+      # - "9301:9301"

@@ -1,62 +1,79 @@
-# mtt — MetaTube 零侵入外围伴侣服务
+# mtt — MetaTube 零侵入外围伴侣与 Emby 增强后端
 
-`mtt` 是围绕官方原版 [`metatube-server`](https://metatube-community.github.io/) 打造的轻量级外围编排与媒体库增强工具。**不修改原版 `metatube-server` 镜像本体**，仅通过其 OpenAPI 3.1.1 REST 接口通信，以单 Go 二进制 + 内嵌极简 React WebUI + SQLite WAL 交付。
+`mtt` 是围绕官方原版 [`metatube-server`](https://metatube-community.github.io/) 打造的零侵入增强服务。**不修改原版 `metatube-server` 镜像本体**，提供 **Lite** 与 **Plus** 两个发行版本（共享同一套 SQLite `/data` 配置与缓存，随时可无痛互切）：
 
-## 核心能力
+## 版本对比：Lite vs Plus
 
-1. **文件名「牛皮癣」清洗与防误伤番号解析**
-   - 内置常开清洗词库与正则（可在线测试与自定义），去除论坛网址、分辨率与干扰标签；保护 `T28`/`200GANA`/`1997`/`091` 等特殊前缀与 `H.264`/`xxch` 防误判；支持多段 `CD1..CD10` 主从协同与 `FC2 SP` 花絮自动入 `extras/`。
-   - **垃圾文件处理开关（每库独立，默认关闭）**：默认仅跳过不碰目录；开启后将广告 `.url`/`.txt`/`.html` 等安全移入同盘回收站。
-2. **高清三件套（封面 + 剧照画廊 + 动态签名预告片）**
-   - **高清封面**：优先 `big_cover_url`，二进制魔数 + 像素门槛防 HTML 错误页/占位图。
-   - **高清剧照画廊**：自动拉取 `preview_images` 并跨源补图（如主源无剧照自动从 `FANZA` 等补齐），SHA-256 去重写入 `extrafanart/` 与可选 Emby `backdrop1..N.jpg`。
-   - **高清预告片**：默认生成带 HMAC 签名的动态 `.strm` 指向 `mtt` 本地流式接口，支持多源降级、30 分钟地区冷却、MP4 `Range` 拖动透传、HLS `.m3u8` 分片签名重写与空闲超时控制；亦支持静态 `.strm` 与下载本地 `.mp4`。
-3. **6 种整理模式、智能洗版与同盘原子回收站**
-   - 支持 `hardlink` / `symlink` / `move` / `copy` / `inplace` / `strm` 与独立元数据目录（预告片始终留在视频目录 `trailers/` 确保 Emby 识别）。
-   - 区分内嵌/外挂字幕权重，低优版本刮削前零网络短路跳过；高优升级支持无损继承旧版外挂字幕，并把旧版原子移入同盘 `.mtt-trash/`（含硬链接 `nlink` 提醒与原路径/并存一键还原）。
-4. **可视化裁剪工作室、仅重译、定向补全与三源字幕中心**
-   - 实时拖动 `pos` 预览裁切、剧照一键设为海报、支持 `Ctrl+V` 粘贴/上传与 90°/180°/270° 旋转，重绘角标永远基于纯净原图不叠水印。
-   - 独立「仅重新翻译（只写 NFO）」「定向补全（封面/剧照/预告片）」。
-   - 三源字幕中心（本地目录 + GitHub 仓库 + 迅雷公开接口），自动统一转码 UTF-8、剔除乱码与非中文对白、支持 CD1/CD2 匹配。
-5. **生态联动与可观测运维**
-   - qBittorrent Webhook + 分类轮询（完成后打 `mtt-done` 标签）。
-   - Emby / Jellyfin 防抖合并刷新（默认 15s）+ Webhook 接收 + 缺失演员头像自动补全。
-   - 上游查重桥接接口 `GET /api/v1/bridge/check?number=SSIS-001`。
-   - 多渠道通知（Telegram / 飞书 / 企微 / Bark / Webhook，独立逐条/批量汇总模式）。
-   - 媒体库健康体检 + 一键修复、5 域缓存面板、每日 `VACUUM INTO` 自动备份、一键脱敏日志导出。
+| 特性 | `mtt Lite`（纯 Emby 增强后端） | `mtt Plus`（全功能媒体库伴侣） |
+| :--- | :---: | :---: |
+| **定位** | 专职 Emby/Jellyfin 的 MetaTube 增强网关（尤其适合 `.strm` 库） | 增强网关 + 独立本地整理 / 洗版 / 字幕 / 裁剪全套工作流 |
+| **去牛皮癣 + CID 解码 + 源排序 + 跨源补图 + 翻译缓存** | ✅ | ✅ |
+| **1080p/720p 自适应 `.strm` 预告片高速流代理（含 `r18.com` 救活）** | ✅ | ✅ |
+| **Emby Webhook 自动补 8 张高清剧照 + 防抖联动 Generate Trailers** | ✅ | ✅ |
+| **WebUI** | **默认省去（仅暴露 `:9300` 纯后端）**；需要时在 Compose 取消注释 `- "9301:9301"` 即开启极简 3 页管理端 | 默认随 `:9300` 提供完整 8 页控制台 |
+| **本地目录整理 / 硬链接 / 洗版 / 回收站 / 三源字幕 / 封面手裁 / qB / 通知** | ❌（编译期物理剔除，无需挂载媒体盘） | ✅ |
+| **Docker 镜像体积** | **超轻量（无 `ffmpeg`，~25 MB）** | 标准全量版（含 `ffmpeg`） |
+
+---
 
 ## 快速开始
 
-### Docker Compose（与原版 metatube-server 零侵入联动）
+### 1. `mtt Lite`（推荐给纯 Emby / `.strm` 用户）
 
 ```bash
 cd deploy
-cp compose.yaml docker-compose.yml
-# 按需修改 METATUBE_TOKEN / PROXY_URL / DOWNLOADS_DIR / MEDIA_DIR
-docker compose up -d
+docker compose -f compose.lite.yaml up -d
 ```
 
-打开浏览器访问 `http://<你的IP>:9300` 完成首次管理员初始化。
+- **默认状态（无 WebUI）**：仅映射 `9300:9300` 纯无头后端（访问 `http://<宿主机>:9300/` 仅返回 JSON 状态，不暴露管理界面）。
+- **需要打开 WebUI 时**：编辑 `deploy/compose.lite.yaml`，取消注释端口映射即可开启独立管理端口（极简 3 页：观测台 / 工具箱 / 系统设置）：
+  ```yaml
+  ports:
+    - "9300:9300"
+    - "9301:9301" # 取消注释并 docker compose -f compose.lite.yaml up -d 即打开 http://<宿主机>:9301
+  ```
+- 如希望连容器内部的 `:9301` 监听也彻底关闭，可在环境变量中设置 `MTT_WEBUI_LISTEN=off`。
+- **Emby 侧对接**：
+  1. Emby MetaTube 插件的 `Server` 地址填写 `http://<mtt宿主机>:9300`。
+  2. Emby `Webhooks` 通知新增 `library.new` 事件，目标地址填写 `http://<mtt宿主机>:9300/api/v1/webhooks/mediaserver?api_key=<你的API_KEY>`。
 
-### 本地单二进制开发与离线 Demo
+### 2. `mtt Plus`（需要本地文件整理、洗版、回收站、三源字幕或封面手裁）
+
+```bash
+cd deploy
+docker compose -f compose.plus.yaml up -d
+```
+
+打开浏览器访问 `http://<宿主机>:9300` 完成首次管理员初始化。
+
+---
+
+## 本地单二进制构建与运行
 
 ```powershell
-# 编译 WebUI 并交叉编译 Windows/Linux 二进制
+# 同时编译 Plus & Lite 的 WebUI 与 Windows/Linux 双版本二进制，并运行全部单元测试
 .\scripts\build.ps1
 
-# 启动内置 Mock MetaTube 的离线演示模式（零外部依赖）
-.\mtt.exe serve --dev-mock-metatube --listen :9300
+# 启动 mtt Lite（默认无 WebUI，仅监听 :9300）
+.\dist\mtt-lite-windows-amd64.exe serve --dev-mock-metatube --listen :9300
+
+# 启动 mtt Lite 并通过独立端口开启可选 WebUI
+.\dist\mtt-lite-windows-amd64.exe serve --dev-mock-metatube --listen :9300 --webui-listen :9301
+
+# 启动 mtt Plus（完整版）
+.\dist\mtt-plus-windows-amd64.exe serve --dev-mock-metatube --listen :9300
 ```
 
 ## 主要环境变量
 
-| 变量 | 说明 | 默认值 |
-| --- | --- | --- |
-| `MTT_LISTEN` | 监听地址 | `:9300` |
-| `MTT_DATA_DIR` | 数据库/缓存/密钥落盘目录 | `./data` |
-| `MTT_SERVER_URL` | `metatube-server` 地址 | `http://127.0.0.1:8080` |
-| `MTT_SERVER_TOKEN` | `metatube-server` Bearer Token | 空 |
-| `MTT_PUBLIC_BASE_URL` | 动态预告片 `.strm` 指向的 `mtt` 外部可达地址 | `http://127.0.0.1:9300` |
-| `MTT_ALLOWED_ROOTS` | 允许访问的路径白名单（逗号分隔，防越权遍历） | 空（不限） |
-| `HTTP_PROXY` / `HTTPS_PROXY` | 外网代理（支持 `socks5://` / `http://`，内网与 Docker 服务名自动直连） | 空 |
-| `PUID` / `PGID` / `UMASK` | 容器内运行权限（Docker 镜像） | `0` / `0` / `022` |
+| 变量 | 适用版本 | 说明 | 默认值 |
+| :--- | :--- | :--- | :--- |
+| `MTT_LISTEN` | Plus / Lite | 网关主端口（Lite 下为纯无头后端） | `:9300` |
+| `MTT_WEBUI_LISTEN` | Lite | 可选独立 WebUI 监听地址（CLI 默认为空关闭；Docker 镜像内默认 `:9301` 仅靠映射端口暴露；设 `off` 彻底禁用） | CLI: 空 / Docker: `:9301` |
+| `MTT_DATA_DIR` | Plus / Lite | SQLite 数据库、缓存与密钥目录（Plus/Lite 通用） | `./data` |
+| `MTT_SERVER_URL` | Plus / Lite | 上游官方 `metatube-server` 地址 | `http://127.0.0.1:8080` |
+| `MTT_SERVER_TOKEN` | Plus / Lite | 上游 `metatube-server` Bearer Token | 空 |
+| `MTT_PUBLIC_BASE_URL` | Plus / Lite | 写入 Emby 预告片 `.strm` 的外部可达网关地址 | `http://127.0.0.1:9300` |
+| `MTT_ALLOWED_ROOTS` | Plus | 本地整理目录白名单（逗号分隔） | 空 |
+| `HTTP_PROXY` / `HTTPS_PROXY` | Plus / Lite | 出站代理（支持 `socks5://` / `http://`，内网与 Docker 服务名自动直连） | 空 |
+| `PUID` / `PGID` / `UMASK` | Plus / Lite | Docker 容器非 root 运行权限 | `0` / `0` / `022` |

@@ -1,4 +1,5 @@
-# Stage 1: Build embedded React WebUI
+# mtt Plus — Full Edition (Emby Enhanced Gateway + Local Organizer + Wash/Trash + Subtitles + Crop Studio + ffmpeg)
+# Stage 1: Build embedded React WebUI (Full 8-page Plus UI)
 FROM node:22-alpine AS web-builder
 ARG NPM_REGISTRY=https://registry.npmjs.org
 WORKDIR /src/web

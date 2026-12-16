@@ -3,6 +3,10 @@
 /data
 /mtt
 /mtt.exe
+/mtt-plus
+/mtt-plus.exe
+/mtt-lite
+/mtt-lite.exe
 web/node_modules
 *.db
 *.db-wal
