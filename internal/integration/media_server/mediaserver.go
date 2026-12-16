@@ -183,8 +183,11 @@ func (s *Service) GetLibrarySummary(ctx context.Context, forceRefresh bool) *Lib
 				if it.LocalTrailerCount > 0 {
 					sum.WithTrailerCount++
 				}
-				if strings.TrimSpace(it.ProviderIds["MetaTube"]) != "" {
-					sum.WithMetaTubeCount++
+				for pk, pv := range it.ProviderIds {
+					if strings.EqualFold(pk, "metatube") && strings.TrimSpace(pv) != "" {
+						sum.WithMetaTubeCount++
+						break
+					}
 				}
 			}
 		}

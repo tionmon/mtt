@@ -55,10 +55,17 @@ func (s *Service) RunScan(ctx context.Context) (*ScanSummary, error) {
 		record(0, "db_health", "error", "mtt.db", map[string]any{"integrity": integrity, "error": fmt.Sprint(err)})
 	}
 
-	// 2. Scan all indexed media items
-	items, _, err := s.store.ListMediaItems(db.MediaFilter{Page: 1, PageSize: 200})
-	if err != nil {
-		return nil, err
+	// 2. Scan all indexed media items (paginated so libraries > 200 items are fully audited)
+	var items []db.MediaItem
+	for page := 1; ; page++ {
+		batch, total, err := s.store.ListMediaItems(db.MediaFilter{Page: page, PageSize: 200})
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, batch...)
+		if len(batch) == 0 || len(items) >= total {
+			break
+		}
 	}
 
 	byNumPart := make(map[string][]db.MediaItem)
@@ -78,7 +85,7 @@ func (s *Service) RunScan(ctx context.Context) (*ScanSummary, error) {
 				target := strings.TrimSpace(string(raw))
 				if target == "" || st.Size() == 0 {
 					record(m.ID, "broken_strm", "error", m.VideoPath, map[string]any{"reason": "empty .strm file"})
-				} else if !strings.HasPrefix(strings.ToLower(target), "http://") && !strings.HasPrefix(strings.ToLower(target), "https://") {
+				} else if !isRemoteSTRMTarget(target) && !isUnmountedExternalSTRMTarget(target) {
 					if _, err := os.Stat(target); err != nil {
 						record(m.ID, "broken_strm", "warning", m.VideoPath, map[string]any{"reason": "local .strm target missing", "target": target})
 					}
@@ -197,4 +204,48 @@ func (s *Service) FixIssue(ctx context.Context, issueID int64) error {
 	}
 
 	return s.store.UpdateAuditIssueStatus(target.ID, "fixed")
+}
+
+func isRemoteSTRMTarget(target string) bool {
+	lower := strings.ToLower(strings.TrimSpace(target))
+	for _, scheme := range []string{"http://", "https://", "rtmp://", "rtsp://", "smb://", "nfs://", "dav://", "davs://", "ftp://"} {
+		if strings.HasPrefix(lower, scheme) {
+			return true
+		}
+	}
+	return false
+}
+
+// isUnmountedExternalSTRMTarget returns true when a local path inside a .strm points to a
+// host/Emby mount root (such as /volume1/CloudNAS/...) that is intentionally not mounted
+// inside the mtt container, avoiding false-positive broken_strm warnings.
+func isUnmountedExternalSTRMTarget(target string) bool {
+	t := strings.TrimSpace(target)
+	if t == "" {
+		return false
+	}
+	// Unix-style absolute path (e.g. /volume1/CloudNAS/CloudDrive/...)
+	if strings.HasPrefix(t, "/") {
+		parts := strings.Split(strings.TrimPrefix(filepath.ToSlash(filepath.Clean(t)), "/"), "/")
+		if len(parts) == 0 || parts[0] == "" {
+			return false
+		}
+		var mountRoot string
+		if len(parts) >= 3 {
+			mountRoot = "/" + parts[0] + "/" + parts[1]
+		} else {
+			mountRoot = "/" + parts[0]
+		}
+		if _, err := os.Stat(mountRoot); os.IsNotExist(err) {
+			return true
+		}
+		return false
+	}
+	// Windows drive-letter path (e.g. Z:\CloudNAS\...)
+	if vol := filepath.VolumeName(t); vol != "" {
+		if _, err := os.Stat(vol + string(os.PathSeparator)); os.IsNotExist(err) {
+			return true
+		}
+	}
+	return false
 }
