@@ -27,6 +27,7 @@ var (
 	}
 
 	reDateMeta      = regexp.MustCompile(`\b(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\b`)
+	reDomainAt      = regexp.MustCompile(`(?i)(?:^|[\s_\-\[\(])(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,10}@`)
 	reLinkHash      = regexp.MustCompile(`(?i)urn:btih:[a-z0-9]+|\|(?:\d{6,}|[a-f0-9]{32})\|`)
 	reCodecH26x     = regexp.MustCompile(`(?i)\b[hx][._-]?26[45]\b`)
 	reFrameRate     = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\(])(?:8k|4k|2160p|1440p|1080p|720p|480p)?[._\-\s]*(?:120|60|30)\s*(?:fps|帧)(?:$|[\s._\-\]\)])`)
@@ -42,7 +43,9 @@ var (
 	rePrefixMaker   = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(\d{2,3})([a-z]{2,6})[-_\s](\d{2,6})(?:$|[^0-9])`)
 	reAlphaNumLabel = regexp.MustCompile(`(?i)\b([a-z]\d{1,2}[a-z]{0,4})[-_\s]?(\d{3,6})\b`) // e.g., T28-613, S2MBD-012
 	reStdCode       = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])([a-z]{2,10})[-_\s](\d{2,6})(?:$|[^0-9])`)
-	reCompactCode   = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])([a-z]{2,8})(\d{3,6})(?:$|[^0-9])`)
+	reCompactCID    = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:h_)?(\d{2,3})([a-z]{2,6})0*(\d{3,5})(?:$|[^0-9])`)
+	reCompactCode   = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:h_\d+)?([a-z]{2,8})(\d{3,6})(?:$|[^0-9])`)
+	rePartNumTrail  = regexp.MustCompile(`(?i)[-_]([1-9])(?:[-_](?:8k|4k|2160p|1440p|1080p|720p|vr|c|ch|u|uc))?$`)
 	reWesternDate   = regexp.MustCompile(`(?:^|[^A-Za-z0-9])([A-Za-z][A-Za-z0-9]{2,20})[._-]((?:19|20)\d{2}|\d{2})[._-](\d{1,2})[._-](\d{1,2})(?:$|[^0-9])`)
 
 	rePartCD        = regexp.MustCompile(`(?i)(?:^|[\s._\-])(?:cd|part|disc|vol)[-_\s]?0*(\d{1,3})(?:$|[\s._\-\]\)])`)
@@ -114,6 +117,7 @@ func CleanFileName(raw string, cfg CleanerConfig) string {
 	s := fsutil.NormalizeNFC(strings.TrimSpace(raw))
 	s = reZeroWidth.ReplaceAllString(s, "")
 	s = reLinkHash.ReplaceAllString(s, " ")
+	s = reDomainAt.ReplaceAllString(s, " ")
 
 	// Apply custom regex rules first (e.g., [hhd800.com]@, 【第一会所】).
 	for _, expr := range cfg.Regexes {
@@ -261,6 +265,14 @@ func detectPartIndex(cleaned string, hasSub *bool) int {
 			return 6
 		}
 	}
+	// Detect trailing numeric part like juvr00294_1_8k or ssis001_2 (avoid matching regular code digits like SSIS-001).
+	if m := rePartNumTrail.FindStringSubmatch(cleaned); len(m) > 1 {
+		if idx := strings.LastIndex(cleaned, m[0]); idx >= 6 {
+			if n, err := strconv.Atoi(m[1]); err == nil && n >= 1 && n <= 9 {
+				return n
+			}
+		}
+	}
 	return 0
 }
 
@@ -375,11 +387,23 @@ func extractNumber(s string, res *ParseResult) {
 		return
 	}
 
-	// 7. Compact code without hyphen (e.g. ssis001, t2800586)
+	// 7. Compact code without hyphen (e.g. ssis00001, juvr00294, t2800586, 118abw00001, 300mium01307)
 	if m := regexp.MustCompile(`(?i)\b(t28)0*(\d{3,5})\b`).FindStringSubmatch(noDate); len(m) > 2 {
 		res.Number = "T28-" + trimRedundantLeadingZeros(m[2])
 		res.ShortNumber = res.Number
 		res.Category = "censored"
+		return
+	}
+	for _, m := range reCompactCID.FindAllStringSubmatch(noDate, -1) {
+		makerNum := m[1]
+		prefix := strings.ToUpper(m[2])
+		if noisePrefixes[prefix] {
+			continue
+		}
+		digits := trimRedundantLeadingZeros(m[3])
+		res.Number = makerNum + prefix + "-" + digits
+		res.ShortNumber = prefix + "-" + digits
+		res.Category = "amateur"
 		return
 	}
 	for _, m := range reCompactCode.FindAllStringSubmatch(noDate, -1) {

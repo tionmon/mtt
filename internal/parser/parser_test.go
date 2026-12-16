@@ -90,6 +90,26 @@ func TestParsePathEdgeCases(t *testing.T) {
 			path:    "/dl/beach-ABC-123.mp4",
 			wantNum: "ABC-123", wantShort: "ABC-123", wantSub: false,
 		},
+		{
+			name:     "real emby strm 4k2.me@juvr00294_1_8k",
+			path:     "/media/Winlog/imtt/juvr-294/4k2.me@juvr00294_1_8k.strm",
+			wantNum:  "JUVR-294", wantShort: "JUVR-294", wantPart: 1, wantRes: "8K",
+		},
+		{
+			name:     "real emby strm 4k2.me@juvr00294_2_8k",
+			path:     "/media/Winlog/imtt/juvr-294/4k2.me@juvr00294_2_8k.strm",
+			wantNum:  "JUVR-294", wantShort: "JUVR-294", wantPart: 2, wantRes: "8K",
+		},
+		{
+			name:    "real emby strm 4k688.com@300MIUM-1307",
+			path:    "/media/Winlog/imtt/300MIUM-1307/4k688.com@300MIUM-1307.strm",
+			wantNum: "300MIUM-1307", wantShort: "MIUM-1307",
+		},
+		{
+			name:    "compact FANZA maker prefix CID 118abw00001",
+			path:    "/dl/118abw00001.mp4",
+			wantNum: "118ABW-001", wantShort: "ABW-001",
+		},
 	}
 
 	for _, tc := range cases {

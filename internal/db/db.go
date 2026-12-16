@@ -673,6 +673,17 @@ func (s *Store) FindMediaByNumber(numberNorm string) ([]MediaItem, error) {
 	return out, rows.Err()
 }
 
+func (s *Store) FindMediaByProviderID(provider, providerID string) (*MediaItem, error) {
+	m, err := scanMediaItem(s.readDB.QueryRow(
+		`SELECT `+mediaSelectCols+` FROM media_items WHERE LOWER(provider) = LOWER(?) AND LOWER(provider_id) = LOWER(?) ORDER BY updated_at DESC LIMIT 1`,
+		strings.TrimSpace(provider), strings.TrimSpace(providerID),
+	))
+	if err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
 type MediaFilter struct {
 	Query       string
 	LibraryID   int64

@@ -16,7 +16,9 @@ import (
 	"unicode"
 
 	"github.com/mtt-project/mtt/internal/config"
+	"github.com/mtt-project/mtt/internal/fsutil"
 	"github.com/mtt-project/mtt/internal/metatube"
+	"github.com/mtt-project/mtt/internal/parser"
 )
 
 type ServerInfo struct {
@@ -30,6 +32,22 @@ type ActorSyncResult struct {
 	Updated  int      `json:"updated"`
 	Skipped  int      `json:"skipped"`
 	Failures []string `json:"failures,omitempty"`
+}
+
+type EnrichResult struct {
+	Checked        int      `json:"checked"`
+	Enriched       int      `json:"enriched"`
+	StillsUploaded int      `json:"stills_uploaded"`
+	Skipped        int      `json:"skipped"`
+	Failures       []string `json:"failures,omitempty"`
+}
+
+type embyMovieItem struct {
+	ID                string            `json:"Id"`
+	Name              string            `json:"Name"`
+	Path              string            `json:"Path"`
+	ProviderIds       map[string]string `json:"ProviderIds"`
+	BackdropImageTags []string          `json:"BackdropImageTags"`
 }
 
 type Service struct {
@@ -292,6 +310,216 @@ func (s *Service) BackfillMissingActorAvatars(ctx context.Context, limit int) (*
 	return res, nil
 }
 
+// EnrichItemStills fetches high-res preview_images via MetaTube (with cross-source fallback)
+// and uploads them directly into Emby/Jellyfin as Backdrop index 1..N (preserving Backdrop 0 cover,
+// zero disk writes on read-only/STRM cloud mounts!).
+func (s *Service) EnrichItemStills(ctx context.Context, itemID string, maxStills int, force bool) (int, error) {
+	rt := s.getSettings()
+	base, key, err := requireServerConfig(rt)
+	if err != nil {
+		return 0, err
+	}
+	if maxStills <= 0 || maxStills > 15 {
+		maxStills = 8
+	}
+
+	hc := config.NewHTTPClient("", 20*time.Second)
+	u := fmt.Sprintf("%s/Items?Ids=%s&Fields=ProviderIds,BackdropImageTags,Path", base, url.QueryEscape(itemID))
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	setAuthHeader(req, key)
+	resp, err := hc.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("fetch emby item HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		Items []embyMovieItem `json:"Items"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil || len(payload.Items) == 0 {
+		return 0, errors.New("emby item not found")
+	}
+	return s.uploadStillsForEmbyItem(ctx, hc, base, key, payload.Items[0], maxStills, force)
+}
+
+// EnrichLibraryStills sweeps Movies in Emby/Jellyfin that have <= 1 Backdrop and injects HD stills.
+func (s *Service) EnrichLibraryStills(ctx context.Context, maxStills, limit int, force bool) (*EnrichResult, error) {
+	rt := s.getSettings()
+	base, key, err := requireServerConfig(rt)
+	if err != nil {
+		return nil, err
+	}
+	if maxStills <= 0 || maxStills > 15 {
+		maxStills = 8
+	}
+	if limit <= 0 || limit > 300 {
+		limit = 50
+	}
+
+	hc := config.NewHTTPClient("", 25*time.Second)
+	u := fmt.Sprintf("%s/Items?Recursive=true&IncludeItemTypes=Movie&Fields=ProviderIds,BackdropImageTags,Path&Limit=%d", base, limit)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	setAuthHeader(req, key)
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("list emby movies HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		Items []embyMovieItem `json:"Items"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, err
+	}
+
+	res := &EnrichResult{}
+	for _, it := range payload.Items {
+		res.Checked++
+		if !force && len(it.BackdropImageTags) > 1 {
+			res.Skipped++
+			continue
+		}
+		n, err := s.uploadStillsForEmbyItem(ctx, hc, base, key, it, maxStills, force)
+		if err != nil {
+			res.Failures = append(res.Failures, fmt.Sprintf("%s: %v", it.Name, err))
+			continue
+		}
+		if n == 0 {
+			res.Skipped++
+			continue
+		}
+		res.Enriched++
+		res.StillsUploaded += n
+	}
+	return res, nil
+}
+
+func (s *Service) uploadStillsForEmbyItem(
+	ctx context.Context,
+	embyHC *http.Client,
+	base, key string,
+	it embyMovieItem,
+	maxStills int,
+	force bool,
+) (int, error) {
+	if !force && len(it.BackdropImageTags) > 1 {
+		return 0, nil
+	}
+	rt := s.getSettings()
+
+	// Resolve provider:id from Emby ProviderIds["MetaTube"] or by parsing item path/name
+	var provider, providerID string
+	if mtID := strings.TrimSpace(it.ProviderIds["MetaTube"]); mtID != "" {
+		if parts := strings.SplitN(mtID, ":", 2); len(parts) == 2 {
+			provider, providerID = strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+		}
+	}
+
+	var info *metatube.MovieInfo
+	if provider != "" && providerID != "" {
+		if got, err := s.mt.GetMovieInfo(ctx, provider, providerID, true); err == nil {
+			info = got
+		}
+	}
+
+	// Fallback: parse filename/name when ProviderIds["MetaTube"] is missing or lacks stills
+	var stillURLs []string
+	var referer string
+	if info != nil && len(info.PreviewImages) > 0 {
+		stillURLs = info.PreviewImages
+		referer = info.Homepage
+	} else {
+		candidateName := it.Path
+		if candidateName == "" {
+			candidateName = it.Name + ".mp4"
+		}
+		cleanerCfg := parser.CleanerConfig{Words: rt.CleanerWords, Regexes: rt.CleanerRegexes}
+		parsed := parser.ParsePath(candidateName, cleanerCfg)
+		if parsed.Number != "" {
+			if hits, err := s.mt.SearchMovieWithFallback(ctx, parsed, "", "", ""); err == nil {
+				for _, h := range hits {
+					alt, aErr := s.mt.GetMovieInfo(ctx, h.Provider, h.ID, true)
+					if aErr == nil && len(alt.PreviewImages) > 0 {
+						stillURLs = alt.PreviewImages
+						referer = alt.Homepage
+						break
+					}
+				}
+			}
+		}
+	}
+	if len(stillURLs) == 0 {
+		return 0, nil
+	}
+
+	imgHC := config.NewHTTPClient(rt.ProxyURL, 20*time.Second)
+	seenSHA := make(map[string]bool)
+	uploaded := 0
+	// Start at Backdrop index 1 if Backdrop 0 (main HD cover) already exists, otherwise start at 0!
+	nextIdx := 1
+	if len(it.BackdropImageTags) == 0 {
+		nextIdx = 0
+	}
+
+	for _, rawURL := range stillURLs {
+		if uploaded >= maxStills {
+			break
+		}
+		if fsutil.IsPlaceholderImageURL(rawURL) {
+			continue
+		}
+		imgReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		imgReq.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+		if referer != "" {
+			imgReq.Header.Set("Referer", referer)
+		}
+		imgResp, err := imgHC.Do(imgReq)
+		if err != nil || imgResp.StatusCode != http.StatusOK {
+			if imgResp != nil {
+				imgResp.Body.Close()
+			}
+			continue
+		}
+		rawImg, _ := io.ReadAll(io.LimitReader(imgResp.Body, 12*1024*1024))
+		ct := imgResp.Header.Get("Content-Type")
+		imgResp.Body.Close()
+
+		meta, err := fsutil.InspectImage(rawImg, 320, 180)
+		if err != nil || seenSHA[meta.SHA256] {
+			continue
+		}
+		seenSHA[meta.SHA256] = true
+		if !strings.HasPrefix(ct, "image/") {
+			ct = "image/jpeg"
+		}
+
+		b64 := base64.StdEncoding.EncodeToString(rawImg)
+		upURL := fmt.Sprintf("%s/Items/%s/Images/Backdrop/%d", base, url.PathEscape(it.ID), nextIdx)
+		upReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, upURL, strings.NewReader(b64))
+		upReq.Header.Set("Content-Type", ct)
+		setAuthHeader(upReq, key)
+		upResp, err := embyHC.Do(upReq)
+		if err != nil || upResp.StatusCode >= 400 {
+			if upResp != nil {
+				upResp.Body.Close()
+			}
+			continue
+		}
+		upResp.Body.Close()
+		uploaded++
+		nextIdx++
+	}
+	if uploaded > 0 && s.onLog != nil {
+		s.onLog("info", fmt.Sprintf("emby enriched %s (%s): uploaded %d HD backdrop stills", it.Name, it.ID, uploaded))
+	}
+	return uploaded, nil
+}
+
 // HandleWebhook processes Emby/Jellyfin incoming Webhook notifications (e.g. library.new).
 func (s *Service) HandleWebhook(body []byte) (event string, itemName string) {
 	var raw map[string]any
@@ -303,22 +531,37 @@ func (s *Service) HandleWebhook(body []byte) (event string, itemName string) {
 	} else if ev, ok := raw["NotificationType"].(string); ok {
 		event = ev
 	}
+	var itemID string
 	if item, ok := raw["Item"].(map[string]any); ok {
 		if n, ok := item["Name"].(string); ok {
 			itemName = n
+		}
+		if id, ok := item["Id"].(string); ok {
+			itemID = id
 		}
 	} else if n, ok := raw["Name"].(string); ok {
 		itemName = n
 	}
 
-	// If configured, asynchronously backfill missing actor portraits on library.new
-	rt := s.getSettings()
-	if rt.MediaServerAutoActorSync && (strings.Contains(strings.ToLower(event), "library.new") || strings.Contains(strings.ToLower(event), "itemadded")) {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-			defer cancel()
-			_, _ = s.BackfillMissingActorAvatars(ctx, 25)
-		}()
+	evLower := strings.ToLower(event)
+	isNewItem := strings.Contains(evLower, "library.new") || strings.Contains(evLower, "itemadded")
+	if isNewItem {
+		// Automatically enrich new Emby movie with HD stills Backdrops (zero disk writes!)
+		if itemID != "" {
+			go func(id string) {
+				ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+				defer cancel()
+				_, _ = s.EnrichItemStills(ctx, id, 8, false)
+			}(itemID)
+		}
+		// If configured, also backfill missing actor portraits
+		if s.getSettings().MediaServerAutoActorSync {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+				defer cancel()
+				_, _ = s.BackfillMissingActorAvatars(ctx, 25)
+			}()
+		}
 	}
 	return event, itemName
 }

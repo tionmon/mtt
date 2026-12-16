@@ -79,6 +79,16 @@ export function SettingsView({
     }
   }
 
+  const enrichStills = async () => {
+    try {
+      onToast('正在扫描 Emby 缺剧照影片并注入高清剧照...')
+      const res = await api('/api/v1/mediaserver/enrich', { method: 'POST', body: JSON.stringify({ max_stills: 8, limit: 50, force: false }) })
+      onToast(`Emby 剧照注入完成：检查 ${res.checked} 部 · 补全 ${res.enriched} 部 (共上传 ${res.stills_uploaded} 张剧照)`)
+    } catch (e: any) {
+      onToast('补全剧照失败: ' + e.message)
+    }
+  }
+
   const rotateKey = async () => {
     if (!confirm('轮换 API Key 后，原有 qB/Emby Webhook 与外部桥接调用需更新密钥，确认？')) return
     try {
@@ -252,8 +262,9 @@ export function SettingsView({
           <div className="space-y-3">
             <div className="flex items-center justify-between">
               <h4 className="text-sm font-semibold">Emby / Jellyfin 联动</h4>
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
                 <Btn size="sm" onClick={testMS}><TestTube2 className="w-3.5 h-3.5" /> 测试连接</Btn>
+                <Btn size="sm" variant="primary" onClick={enrichStills}>补全 Emby 剧照</Btn>
                 <Btn size="sm" onClick={syncActors}><Users className="w-3.5 h-3.5" /> 补全缺失演员头像</Btn>
               </div>
             </div>

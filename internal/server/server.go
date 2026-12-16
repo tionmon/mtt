@@ -170,6 +170,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/webhooks/mediaserver", auth(s.handleMediaServerWebhook))
 	s.mux.HandleFunc("POST /api/v1/mediaserver/refresh", auth(s.handleMediaServerRefresh))
 	s.mux.HandleFunc("POST /api/v1/mediaserver/actors/backfill", auth(s.handleActorBackfill))
+	s.mux.HandleFunc("POST /api/v1/mediaserver/enrich", auth(s.handleMediaServerEnrich))
 	s.mux.HandleFunc("GET /api/v1/bridge/check", auth(s.handleBridgeCheck))
 
 	// Audit, 5-Domain Cache, Logs & Sanitized Export, DB Backup
@@ -187,8 +188,23 @@ func (s *Server) registerRoutes() {
 	proxyFn := s.d.MetaTube.ProxyHandler("/proxy/metatube")
 	s.mux.HandleFunc("/proxy/metatube/", auth(proxyFn))
 
-	// Embedded WebUI SPA fallback
-	s.mux.Handle("/", spaHandler())
+	// MetaTube-compatible enhanced gateway (/v1/* and /gateway/v1/*) for Emby/Jellyfin MetaTube plugins
+	s.registerGatewayRoutes()
+
+	// Embedded WebUI SPA fallback (with JSON content negotiation on GET / for MetaTube client health checks)
+	spa := spaHandler()
+	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" && r.Method == http.MethodGet {
+			accept := strings.ToLower(r.Header.Get("Accept"))
+			ua := strings.ToLower(r.Header.Get("User-Agent"))
+			if (strings.Contains(accept, "application/json") && !strings.Contains(accept, "text/html")) ||
+				strings.Contains(ua, "emby") || strings.Contains(ua, "jellyfin") || strings.Contains(ua, "metatube") {
+				s.handleGatewayRoot(w, r)
+				return
+			}
+		}
+		spa.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -1249,6 +1265,34 @@ func (s *Server) handleMediaServerRefresh(w http.ResponseWriter, r *http.Request
 func (s *Server) handleActorBackfill(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	res, err := s.d.MediaServer.BackfillMissingActorAvatars(r.Context(), limit)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleMediaServerEnrich(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ItemID    string `json:"item_id"`
+		MaxStills int    `json:"max_stills"`
+		Limit     int    `json:"limit"`
+		Force     bool   `json:"force"`
+	}
+	_ = decodeJSON(r, &body)
+	if body.MaxStills <= 0 {
+		body.MaxStills = 8
+	}
+	if strings.TrimSpace(body.ItemID) != "" {
+		uploaded, err := s.d.MediaServer.EnrichItemStills(r.Context(), strings.TrimSpace(body.ItemID), body.MaxStills, body.Force)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"item_id": body.ItemID, "stills_uploaded": uploaded})
+		return
+	}
+	res, err := s.d.MediaServer.EnrichLibraryStills(r.Context(), body.MaxStills, body.Limit, body.Force)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
