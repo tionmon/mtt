@@ -251,14 +251,7 @@ func (h *Handler) HandleMovieSearch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if provider == "" {
-		sort.SliceStable(results, func(i, j int) bool {
-			pi := providerRank(results[i].Provider)
-			pj := providerRank(results[j].Provider)
-			if pi != pj {
-				return pi < pj
-			}
-			return results[i].Score > results[j].Score
-		})
+		SortSearchHits(results)
 	}
 
 	h.d.Store.AddEventLog("gateway", "info",
@@ -531,6 +524,18 @@ func (h *Handler) HandleMediaServerWebhook(w http.ResponseWriter, r *http.Reques
 	ev, name := h.d.MediaServer.HandleWebhook(raw)
 	h.d.Store.AddEventLog("mediaserver", "info", fmt.Sprintf("webhook received: event=%s item=%s", ev, name), nil)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "event": ev, "item": name})
+}
+
+// SortSearchHits ranks exact search hits by metadata/media richness (FANZA > MGS > FC2 > ...).
+func SortSearchHits(results []metatube.MovieSearchResult) {
+	sort.SliceStable(results, func(i, j int) bool {
+		pi := providerRank(results[i].Provider)
+		pj := providerRank(results[j].Provider)
+		if pi != pj {
+			return pi < pj
+		}
+		return results[i].Score > results[j].Score
+	})
 }
 
 func providerRank(provider string) int {

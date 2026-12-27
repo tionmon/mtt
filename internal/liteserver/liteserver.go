@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -130,10 +132,12 @@ func (s *Server) registerWebUIRoutes() {
 	s.webuiMux.HandleFunc("POST /api/v1/mediaserver/refresh", auth(s.handleMediaServerRefresh))
 	s.webuiMux.HandleFunc("POST /api/v1/mediaserver/enrich", auth(s.handleMediaServerEnrich))
 	s.webuiMux.HandleFunc("POST /api/v1/mediaserver/trailers/generate", auth(s.handleMediaServerGenerateTrailers))
+	s.webuiMux.HandleFunc("POST /api/v1/mediaserver/actors/backfill", auth(s.handleActorBackfill))
 
-	// Cache & Logs
+	// Cache, DB Backup & Logs
 	s.webuiMux.HandleFunc("GET /api/v1/cache/domains", auth(s.handleCacheDomains))
 	s.webuiMux.HandleFunc("DELETE /api/v1/cache/domains/{domain}", auth(s.handleClearCacheDomain))
+	s.webuiMux.HandleFunc("POST /api/v1/db/backup", auth(s.handleDBBackup))
 	s.webuiMux.HandleFunc("GET /api/v1/logs", auth(s.handleListLogs))
 	s.webuiMux.HandleFunc("GET /api/v1/logs/export", auth(s.handleExportSanitizedLogs))
 
@@ -224,49 +228,68 @@ func (s *Server) handleRotateAPIKey(w http.ResponseWriter, _ *http.Request) {
 // ---------- Health & Overview ----------
 
 func (s *Server) handleMetaHealth(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()
 	rt := s.getSettings()
+	forceRefresh := r.URL.Query().Get("refresh") == "1" || r.URL.Query().Get("refresh") == "true"
 
 	mtOK := false
 	var mtInfo any
 	var provs any
-	if info, err := s.d.MetaTube.Health(ctx); err == nil {
-		mtOK = true
-		mtInfo = info
-		if p, pErr := s.d.MetaTube.Providers(ctx); pErr == nil {
-			provs = p
-		}
-	} else {
-		mtInfo = err.Error()
-	}
+	var msSummary *mediaserver.LibrarySummary
 
-	msOK := false
-	var msInfo any = "未配置"
-	if strings.TrimSpace(rt.MediaServerURL) != "" && !strings.EqualFold(rt.MediaServerType, "none") {
-		if info, err := s.d.MediaServer.TestConnection(ctx); err == nil {
-			msOK = true
-			msInfo = info
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if info, err := s.d.MetaTube.Health(ctx); err == nil {
+			mtOK = true
+			mtInfo = info
+			if p, pErr := s.d.MetaTube.Providers(ctx); pErr == nil {
+				provs = p
+			}
 		} else {
-			msInfo = err.Error()
+			mtInfo = err.Error()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		msSummary = s.d.MediaServer.GetLibrarySummary(ctx, forceRefresh)
+	}()
+	wg.Wait()
+
+	msOK := msSummary != nil && msSummary.Connected
+	var msInfo any = "未配置"
+	if msSummary != nil {
+		if msSummary.Connected {
+			msInfo = map[string]any{
+				"ServerName": msSummary.ServerName,
+				"Version":    msSummary.Version,
+			}
+		} else if msSummary.Error != "" {
+			msInfo = msSummary.Error
 		}
 	}
 
+	since24h := time.Now().Add(-24 * time.Hour)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"edition":           "lite",
-		"version":           AppVersion,
-		"gateway_addr":      s.d.Bootstrap.ListenAddr,
-		"webui_addr":        s.d.Bootstrap.WebUIListenAddr,
-		"public_base_url":   rt.PublicBaseURL,
-		"metatube_ok":       mtOK,
-		"metatube_info":     mtInfo,
-		"providers":         provs,
-		"mediaserver_type":  rt.MediaServerType,
-		"mediaserver_ok":    msOK,
-		"mediaserver_info":  msInfo,
-		"translation_cache": s.d.Store.CountTranslationCache(),
-		"trailer_cooldowns": s.d.Trailers.CooldownSnapshot(),
-		"cache_domains":     s.d.Resilience.Stats(s.d.Store.CountTranslationCache(), 0),
+		"edition":                "lite",
+		"version":                AppVersion,
+		"gateway_addr":           s.d.Bootstrap.ListenAddr,
+		"webui_addr":             s.d.Bootstrap.WebUIListenAddr,
+		"public_base_url":        rt.PublicBaseURL,
+		"metatube_ok":            mtOK,
+		"metatube_info":          mtInfo,
+		"providers":              provs,
+		"mediaserver_type":       rt.MediaServerType,
+		"mediaserver_ok":         msOK,
+		"mediaserver_info":       msInfo,
+		"mediaserver":            msSummary,
+		"translation_cache":      s.d.Store.CountTranslationCache(),
+		"trailer_cooldowns":      s.d.Trailers.CooldownSnapshot(),
+		"gateway_events_24h":     s.d.Store.CountEventLogsSince("gateway", since24h),
+		"mediaserver_events_24h": s.d.Store.CountEventLogsSince("mediaserver", since24h),
+		"cache_domains":          s.d.Resilience.Stats(s.d.Store.CountTranslationCache(), 0),
 	})
 }
 
@@ -341,10 +364,11 @@ func (s *Server) handleTestMediaServer(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCleanerTest(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Filename   string   `json:"filename"`
-		Words      []string `json:"words"`
-		Regexes    []string `json:"regexes"`
-		LiveSearch bool     `json:"live_search"`
+		Filename       string   `json:"filename"`
+		Words          []string `json:"words"`
+		Regexes        []string `json:"regexes"`
+		LiveSearch     bool     `json:"live_search"`
+		ResolveTrailer bool     `json:"resolve_trailer"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -375,10 +399,17 @@ func (s *Server) handleCleanerTest(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			resp["search_error"] = err.Error()
 		} else {
+			gateway.SortSearchHits(hits)
 			if len(hits) > 5 {
 				hits = hits[:5]
 			}
 			resp["hits"] = hits
+			if body.ResolveTrailer && len(hits) > 0 {
+				if cands, tErr := s.d.Trailers.Resolve(ctx, parsed.Number, hits[0].Provider, hits[0].ID, nil); tErr == nil && len(cands) > 0 {
+					resp["trailer_candidates"] = cands
+					resp["signed_stream_url"] = s.d.Trailers.BuildDynamicSTRMURL(rt.PublicBaseURL, parsed.Number, cands[0].Provider, cands[0].ID)
+				}
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -425,6 +456,30 @@ func (s *Server) handleMediaServerGenerateTrailers(w http.ResponseWriter, r *htt
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"triggered": ran})
+}
+
+func (s *Server) handleActorBackfill(w http.ResponseWriter, r *http.Request) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	res, err := s.d.MediaServer.BackfillMissingActorAvatars(r.Context(), limit)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleDBBackup(w http.ResponseWriter, _ *http.Request) {
+	rt := s.getSettings()
+	p, err := s.d.Store.BackupNow("manual", rt.BackupRetentionCount)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var sz int64
+	if fi, err := os.Stat(p); err == nil {
+		sz = fi.Size()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"path": filepath.Base(p), "size_bytes": sz})
 }
 
 func (s *Server) handleMediaServerEnrich(w http.ResponseWriter, r *http.Request) {

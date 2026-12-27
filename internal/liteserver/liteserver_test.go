@@ -138,12 +138,20 @@ func TestLiteServerStrictPortSeparationAndGatewayFlow(t *testing.T) {
 		t.Fatalf("webui meta health failed: %d %s", healthRec.Code, healthRec.Body.String())
 	}
 
-	cleanReq := httptest.NewRequest(http.MethodPost, "/api/v1/cleaner/test", bytes.NewBufferString(`{"filename":"[hhd800.com]@ssis00001_1_8k.strm","live_search":true}`))
+	cleanReq := httptest.NewRequest(http.MethodPost, "/api/v1/cleaner/test", bytes.NewBufferString(`{"filename":"[hhd800.com]@ssis00001_1_8k.strm","live_search":true,"resolve_trailer":true}`))
 	cleanReq.Header.Set("X-API-Key", "mtt_lite_test_key")
 	cleanRec := httptest.NewRecorder()
 	ui.ServeHTTP(cleanRec, cleanReq)
-	if cleanRec.Code != http.StatusOK || !strings.Contains(cleanRec.Body.String(), `"SSIS-001"`) || !strings.Contains(cleanRec.Body.String(), `"FANZA"`) {
+	if cleanRec.Code != http.StatusOK || !strings.Contains(cleanRec.Body.String(), `"SSIS-001"`) || !strings.Contains(cleanRec.Body.String(), `"FANZA"`) || !strings.Contains(cleanRec.Body.String(), `"signed_stream_url"`) {
 		t.Fatalf("webui cleaner live test failed: %d %s", cleanRec.Code, cleanRec.Body.String())
+	}
+
+	bakReq := httptest.NewRequest(http.MethodPost, "/api/v1/db/backup", nil)
+	bakReq.Header.Set("X-API-Key", "mtt_lite_test_key")
+	bakRec := httptest.NewRecorder()
+	ui.ServeHTTP(bakRec, bakReq)
+	if bakRec.Code != http.StatusOK || !strings.Contains(bakRec.Body.String(), `"path"`) {
+		t.Fatalf("webui db backup failed: %d %s", bakRec.Code, bakRec.Body.String())
 	}
 
 	// 7. Config helper IsWebUIDisabled

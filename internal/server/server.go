@@ -1318,6 +1318,7 @@ func (s *Server) handleGatewayDiagnose(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
+	gateway.SortSearchHits(hits)
 	if len(hits) > 5 {
 		hits = hits[:5]
 	}

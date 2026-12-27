@@ -177,12 +177,33 @@ func runServe(args []string) {
 		}
 	}
 
+	// Periodic maintenance goroutine: VACUUM INTO backup + prune old event logs (prevents unbounded DB growth)
+	maintCtx, maintCancel := context.WithCancel(context.Background())
+	go func() {
+		ticker := time.NewTicker(12 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-maintCtx.Done():
+				return
+			case <-ticker.C:
+				if p, err := store.BackupNow("daily", getRT().BackupRetentionCount); err == nil {
+					store.AddEventLog("db", "info", "scheduled backup created: "+filepath.Base(p), nil)
+				}
+				if pruned, err := store.PruneEventLogs(5000); err == nil && pruned > 0 {
+					store.AddEventLog("db", "info", fmt.Sprintf("pruned %d old event log rows", pruned), nil)
+				}
+			}
+		}
+	}()
+
 	// Graceful shutdown for both gateway and optional WebUI servers
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		sig := <-sigCh
 		log.Printf("[mtt-lite] received %v, shutting down...", sig)
+		maintCancel()
 		msSvc.Stop()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()

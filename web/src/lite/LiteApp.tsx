@@ -3,6 +3,7 @@ import {
   Activity,
   Check,
   Copy,
+  Database,
   Download,
   Film,
   ImagePlus,
@@ -13,9 +14,10 @@ import {
   Settings,
   Sun,
   Trash2,
+  Users,
   Wrench,
 } from 'lucide-react'
-import { api, AuthStatus, RuntimeSettings } from '../api'
+import { api, AuthStatus, fmtBytes, RuntimeSettings } from '../api'
 import { Badge, Btn, Card, Field, Input, Select } from '../components/UI'
 
 type LitePage = 'monitor' | 'tools' | 'settings'
@@ -32,8 +34,20 @@ interface LiteHealth {
   mediaserver_type: string
   mediaserver_ok: boolean
   mediaserver_info: any
+  mediaserver?: {
+    connected: boolean
+    server_name?: string
+    version?: string
+    total_movies?: number
+    with_stills_count?: number
+    with_trailer_count?: number
+    with_metatube_count?: number
+    error?: string
+  }
   translation_cache: number
   trailer_cooldowns: Record<string, string>
+  gateway_events_24h?: number
+  mediaserver_events_24h?: number
 }
 
 interface LogEntry {
@@ -211,16 +225,25 @@ function MonitorView({ auth, showToast }: { auth: AuthStatus; showToast: (m: str
   const [autoRefresh, setAutoRefresh] = useState(true)
   const [copied, setCopied] = useState('')
 
-  const load = async () => {
+  const load = async (forceRefresh = false) => {
     try {
       const [h, l] = await Promise.all([
-        api<LiteHealth>('/api/v1/meta/health'),
+        api<LiteHealth>(`/api/v1/meta/health${forceRefresh ? '?refresh=1' : ''}`),
         api<LogEntry[]>(`/api/v1/logs?limit=80${moduleFilter ? `&module=${encodeURIComponent(moduleFilter)}` : ''}`),
       ])
       setHealth(h)
       setLogs(l)
     } catch {
       // ignore transient poll error
+    }
+  }
+
+  const backupNow = async () => {
+    try {
+      const res = await api('/api/v1/db/backup', { method: 'POST' })
+      showToast(`数据库备份完成：${res.path} (${fmtBytes(res.size_bytes)})`)
+    } catch (err: any) {
+      showToast('备份失败: ' + err.message)
     }
   }
 
@@ -241,6 +264,10 @@ function MonitorView({ auth, showToast }: { auth: AuthStatus; showToast: (m: str
   const baseURL = health?.public_base_url || 'http://<宿主机IP>:9300'
   const webhookURL = `${baseURL.replace(/\/$/, '')}/api/v1/webhooks/mediaserver?api_key=${auth.api_key || '<API_KEY>'}`
   const cooldownCount = Object.keys(health?.trailer_cooldowns || {}).length
+  const ms = health?.mediaserver
+  const totalMovies = ms?.total_movies ?? 0
+  const stillsPct = totalMovies > 0 ? Math.round(((ms?.with_stills_count ?? 0) / totalMovies) * 100) : 0
+  const trailerPct = totalMovies > 0 ? Math.round(((ms?.with_trailer_count ?? 0) / totalMovies) * 100) : 0
 
   return (
     <div className="space-y-5">
@@ -254,22 +281,28 @@ function MonitorView({ auth, showToast }: { auth: AuthStatus; showToast: (m: str
           <div className="mt-2 text-sm font-mono truncate text-zinc-900 dark:text-zinc-100">
             {health?.metatube_ok ? health.metatube_info?.version || 'connected' : String(health?.metatube_info || '检查中...')}
           </div>
-          <div className="mt-1 text-[11px] text-zinc-400">网关监听 {health?.gateway_addr || ':9300'}</div>
+          <div className="mt-1 text-[11px] text-zinc-400">
+            网关 {health?.gateway_addr || ':9300'} · 24h 刮削 {health?.gateway_events_24h ?? 0} 次
+          </div>
         </div>
 
         <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 p-4">
           <div className="flex items-center justify-between">
-            <span className="text-xs text-zinc-500">Emby 联动</span>
+            <span className="text-xs text-zinc-500">Emby 媒体库</span>
             <Badge color={health?.mediaserver_ok ? 'green' : 'amber'}>
-              {health?.mediaserver_ok ? '已连通' : health?.mediaserver_type === 'none' ? '未配置' : '异常'}
+              {health?.mediaserver_ok ? `${totalMovies} 部` : health?.mediaserver_type === 'none' ? '未配置' : '异常'}
             </Badge>
           </div>
           <div className="mt-2 text-sm font-medium truncate text-zinc-900 dark:text-zinc-100">
             {health?.mediaserver_ok
-              ? `${health.mediaserver_info?.ServerName || 'Emby'} ${health.mediaserver_info?.Version || ''}`
+              ? `${ms?.server_name || 'Emby'} ${ms?.version || ''}`
               : String(health?.mediaserver_info || '未配置')}
           </div>
-          <div className="mt-1 text-[11px] text-zinc-400">Webhook 自动补剧照 & 预告片</div>
+          <div className="mt-1 text-[11px] text-zinc-400">
+            {health?.mediaserver_ok
+              ? `多剧照 ${stillsPct}% · 预告片 ${trailerPct}% · 匹配 ${ms?.with_metatube_count ?? 0}`
+              : 'Webhook 自动补剧照 & 预告片'}
+          </div>
         </div>
 
         <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 p-4">
@@ -280,7 +313,7 @@ function MonitorView({ auth, showToast }: { auth: AuthStatus; showToast: (m: str
           <div className="mt-2 text-2xl font-bold font-mono text-zinc-900 dark:text-zinc-100">
             {health?.translation_cache ?? 0}
           </div>
-          <div className="mt-1 text-[11px] text-zinc-400">条已缓存译文（避免重复请求）</div>
+          <div className="mt-1 text-[11px] text-zinc-400">24h Emby 联动 {health?.mediaserver_events_24h ?? 0} 次</div>
         </div>
 
         <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 p-4">
@@ -294,7 +327,16 @@ function MonitorView({ auth, showToast }: { auth: AuthStatus; showToast: (m: str
       </div>
 
       {/* Quick Pairing Addresses */}
-      <Card title="Emby 快速对接地址" subtitle="网关端口仅提供无头后端服务；本管理界面运行在独立映射端口上">
+      <Card
+        title="Emby 快速对接地址"
+        subtitle="网关端口仅提供无头后端服务；本管理界面运行在独立映射端口上"
+        action={
+          <div className="flex items-center gap-2">
+            <Btn size="sm" onClick={backupNow}><Database className="w-3.5 h-3.5" />备份 DB</Btn>
+            <Btn size="sm" onClick={() => load(true)}><RefreshCw className="w-3.5 h-3.5" />刷新统计</Btn>
+          </div>
+        }
+      >
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
           <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 p-3 flex items-center justify-between gap-2">
             <div className="min-w-0">
@@ -339,7 +381,7 @@ function MonitorView({ auth, showToast }: { auth: AuthStatus; showToast: (m: str
               <RefreshCw className={`w-3.5 h-3.5 ${autoRefresh ? 'animate-spin' : ''}`} />
               {autoRefresh ? '5s 自动' : '已暂停'}
             </Btn>
-            <Btn size="sm" onClick={load}>刷新</Btn>
+            <Btn size="sm" onClick={() => load(true)}>刷新</Btn>
             <a href="/api/v1/logs/export" download>
               <Btn size="sm"><Download className="w-3.5 h-3.5" />导出脱敏日志</Btn>
             </a>
@@ -389,7 +431,7 @@ function ToolsView({ showToast }: { showToast: (m: string) => void }) {
     try {
       const res = await api('/api/v1/cleaner/test', {
         method: 'POST',
-        body: JSON.stringify({ filename: filename.trim(), live_search: liveSearch }),
+        body: JSON.stringify({ filename: filename.trim(), live_search: liveSearch, resolve_trailer: liveSearch }),
       })
       setTestResult(res)
       if (res?.parsed?.number) {
@@ -445,6 +487,21 @@ function ToolsView({ showToast }: { showToast: (m: string) => void }) {
       showToast(msg)
     } catch (err: any) {
       showToast('触发预告片任务失败: ' + err.message)
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  const runSyncActors = async () => {
+    setBusyAction('actors')
+    setActionSummary('')
+    try {
+      const res = await api('/api/v1/mediaserver/actors/backfill?limit=50', { method: 'POST' })
+      const msg = `演员头像补全完成：检查 ${res.checked ?? 0} · 补全 ${res.updated ?? 0} · 跳过 ${res.skipped ?? 0}`
+      setActionSummary(msg)
+      showToast(msg)
+    } catch (err: any) {
+      showToast('补全演员头像失败: ' + err.message)
     } finally {
       setBusyAction('')
     }
@@ -512,6 +569,12 @@ function ToolsView({ showToast }: { showToast: (m: string) => void }) {
                 ))}
               </div>
             )}
+
+            {testResult.signed_stream_url && (
+              <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-3 py-2 font-mono break-all text-emerald-700 dark:text-emerald-300">
+                动态高清预告片直链：{testResult.signed_stream_url}
+              </div>
+            )}
           </div>
         )}
       </Card>
@@ -576,6 +639,10 @@ function ToolsView({ showToast }: { showToast: (m: string) => void }) {
               <Btn onClick={runGenerateTrailers} disabled={busyAction !== ''}>
                 <Film className="w-4 h-4" />
                 {busyAction === 'trailers' ? '执行中...' : '生成预告片 + 扫库'}
+              </Btn>
+              <Btn onClick={runSyncActors} disabled={busyAction !== ''}>
+                <Users className="w-4 h-4" />
+                {busyAction === 'actors' ? '补全中...' : '补缺失演员头像'}
               </Btn>
             </div>
             {actionSummary && (
@@ -738,6 +805,39 @@ function LiteSettingsView({
           </Field>
           <Field label="Emby API Key">
             <Input type="password" value={rt.media_server_api_key} onChange={(e) => setRt({ ...rt, media_server_api_key: e.target.value })} />
+          </Field>
+        </div>
+        <label className="mt-3 flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-300">
+          <input
+            type="checkbox"
+            checked={rt.media_server_auto_actor_sync}
+            onChange={(e) => setRt({ ...rt, media_server_auto_actor_sync: e.target.checked })}
+          />
+          收到 Emby library.new Webhook 时顺便自动补全缺失演员头像
+        </label>
+      </Card>
+
+      <Card title="翻译缓存与引擎覆盖" subtitle="未启用独立引擎时自动透传并缓存 Emby 插件的翻译请求；启用后优先走下方引擎">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
+          <label className="flex items-center gap-2 text-xs pb-2">
+            <input
+              type="checkbox"
+              checked={rt.translate_enabled}
+              onChange={(e) => setRt({ ...rt, translate_enabled: e.target.checked })}
+            />
+            启用网关独立翻译引擎
+          </label>
+          <Field label="主翻译引擎">
+            <Select value={rt.translate_primary_engine} onChange={(e) => setRt({ ...rt, translate_primary_engine: e.target.value })}>
+              <option value="googlefree">Google Free (免 Key)</option>
+              <option value="google">Google Translate API</option>
+              <option value="deepl">DeepL</option>
+              <option value="openai">OpenAI / 兼容 LLM</option>
+              <option value="baidu">百度翻译</option>
+            </Select>
+          </Field>
+          <Field label="目标语言">
+            <Input value={rt.translate_target_lang} onChange={(e) => setRt({ ...rt, translate_target_lang: e.target.value })} placeholder="zh-CN" />
           </Field>
         </div>
       </Card>
