@@ -1,87 +1,155 @@
-name: Release & Test
+name: Build & Release (Plus & Lite)
 
 on:
   push:
-    branches: [main]
+    branches: ["main"]
     tags: ["v*"]
   pull_request:
-    branches: [main]
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
 
 jobs:
   test:
+    name: Test Go & WebUI
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.26"
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 9
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
-      - name: Build WebUI
-        working-directory: web
-        run: |
-          pnpm install --frozen-lockfile || pnpm install
-          pnpm build
-      - name: Run Go Tests
-        run: go test -race -v ./...
+      - name: Checkout
+        uses: actions/checkout@v4
 
-  release:
-    needs: test
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      packages: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - name: Setup Node & pnpm
+        uses: actions/setup-node@v4
         with:
-          go-version: "1.26"
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 9
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Build WebUI
+          node-version: "22"
+
+      - name: Install pnpm@9
+        run: npm install -g pnpm@9
+
+      - name: Build Plus & Lite WebUI
         working-directory: web
         run: |
           pnpm install
           pnpm build
-      - name: Cross-Compile Binaries
-        run: |
-          mkdir -p dist
-          for pair in "linux/amd64" "linux/arm64" "windows/amd64" "darwin/arm64"; do
-            GOOS=${pair%/*}
-            GOARCH=${pair#*/}
-            EXT=""
-            [ "$GOOS" = "windows" ] && EXT=".exe"
-            CGO_ENABLED=0 GOOS=$GOOS GOARCH=$GOARCH go build -trimpath -ldflags="-s -w" -o "dist/mtt-${GOOS}-${GOARCH}${EXT}" ./cmd/mtt
-          done
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+          pnpm build:lite
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run Go Tests
+        run: go test -race ./...
+
+  docker:
+    name: Publish GHCR (${{ matrix.edition }})
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - edition: plus
+            dockerfile: deploy/Dockerfile
+          - edition: lite
+            dockerfile: deploy/Dockerfile.lite
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build & Push Docker Images
+
+      - name: Compute Tags
+        id: meta
+        shell: bash
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          EDITION="${{ matrix.edition }}"
+          TAGS="${IMAGE}:${EDITION}"
+          if [ "${EDITION}" = "plus" ]; then
+            TAGS="${TAGS},${IMAGE}:latest"
+          fi
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF#refs/tags/v}"
+            TAGS="${TAGS},${IMAGE}:${EDITION}-${VER}"
+            if [ "${EDITION}" = "plus" ]; then
+              TAGS="${TAGS},${IMAGE}:${VER}"
+            fi
+          fi
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+
+      - name: Build & Push (${{ matrix.edition }}, amd64 + arm64)
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: deploy/Dockerfile
+          file: ${{ matrix.dockerfile }}
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: |
-            ghcr.io/${{ github.repository }}:${{ github.ref_name }}
-            ghcr.io/${{ github.repository }}:latest
-      - name: Publish GitHub Release
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha,scope=mtt-${{ matrix.edition }}
+          cache-to: type=gha,mode=max,scope=mtt-${{ matrix.edition }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.title=mtt-${{ matrix.edition }}
+
+  release:
+    name: Publish Binaries Release
+    needs: [test, docker]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node & pnpm
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build Plus & Lite WebUI
+        working-directory: web
+        run: |
+          npm install -g pnpm@9
+          pnpm install
+          pnpm build
+          pnpm build:lite
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Cross-Compile Plus & Lite Binaries
+        run: |
+          mkdir -p dist
+          for edition in plus lite; do
+            pkg="./cmd/mtt"
+            if [ "$edition" = "lite" ]; then pkg="./cmd/mtt-lite"; fi
+            for target in "linux/amd64/" "linux/arm64/" "windows/amd64/.exe"; do
+              IFS="/" read -r goos goarch ext <<< "$target"
+              out="dist/mtt-${edition}-${goos}-${goarch}${ext}"
+              echo "Building ${out}..."
+              CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags="-s -w" -o "$out" "$pkg"
+            done
+          done
+          (cd dist && sha256sum mtt-* > SHA256SUMS.txt)
+
+      - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          generate_release_notes: true
           files: dist/*

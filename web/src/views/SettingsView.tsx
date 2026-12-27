@@ -153,8 +153,8 @@ export function SettingsView({
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <Field label="MetaTube Server 地址"><Input value={cfg.metatube_url} onChange={(e) => setCfg({ ...cfg, metatube_url: e.target.value })} placeholder="http://metatube:8080" /></Field>
             <Field label="MetaTube Bearer Token"><Input type="password" value={cfg.metatube_token} onChange={(e) => setCfg({ ...cfg, metatube_token: e.target.value })} placeholder="留空表示无 Token" /></Field>
-            <Field label="外网代理地址 (SOCKS5 / HTTP)" hint="内网与 Docker 服务名自动直连绕过"><Input value={cfg.proxy_url} onChange={(e) => setCfg({ ...cfg, proxy_url: e.target.value })} placeholder="socks5://192.168.1.16:7890" /></Field>
-            <Field label="mtt 对外访问地址 (用于动态预告片 .strm)" hint="Emby 容器能访问到的地址"><Input value={cfg.public_base_url} onChange={(e) => setCfg({ ...cfg, public_base_url: e.target.value })} placeholder="http://192.168.1.164:9300" /></Field>
+            <Field label="外网代理地址 (SOCKS5 / HTTP)" hint="内网与 Docker 服务名自动直连绕过"><Input value={cfg.proxy_url} onChange={(e) => setCfg({ ...cfg, proxy_url: e.target.value })} placeholder="socks5://192.168.1.2:7890" /></Field>
+            <Field label="mtt 对外访问地址 (用于动态预告片 .strm)" hint="Emby 容器能访问到的地址"><Input value={cfg.public_base_url} onChange={(e) => setCfg({ ...cfg, public_base_url: e.target.value })} placeholder="http://192.168.1.10:9300" /></Field>
             <Field label="并发工作协程数 (Workers)"><Input type="number" min={1} max={16} value={cfg.worker_count} onChange={(e) => setCfg({ ...cfg, worker_count: Number(e.target.value) })} /></Field>
             <Field label="回收站保留天数 / 数据库备份保留份数">
               <div className="grid grid-cols-2 gap-2">
@@ -286,7 +286,7 @@ export function SettingsView({
                   <option value="jellyfin">Jellyfin</option>
                 </Select>
               </Field>
-              <Field label="地址"><Input value={cfg.media_server_url} onChange={(e) => setCfg({ ...cfg, media_server_url: e.target.value })} placeholder="http://192.168.1.164:8096" /></Field>
+              <Field label="地址"><Input value={cfg.media_server_url} onChange={(e) => setCfg({ ...cfg, media_server_url: e.target.value })} placeholder="http://192.168.1.10:8096" /></Field>
               <Field label="API Key"><Input type="password" value={cfg.media_server_api_key} onChange={(e) => setCfg({ ...cfg, media_server_api_key: e.target.value })} /></Field>
               <Field label="防抖合并刷新窗口 (秒)"><Input type="number" value={cfg.media_server_debounce_sec} onChange={(e) => setCfg({ ...cfg, media_server_debounce_sec: Number(e.target.value) })} /></Field>
             </div>
@@ -319,7 +319,7 @@ export function SettingsView({
               <Btn size="sm" onClick={testQB}><TestTube2 className="w-3.5 h-3.5" /> 测试 qB 连接</Btn>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              <Field label="qB WebUI 地址"><Input value={cfg.qb_url} onChange={(e) => setCfg({ ...cfg, qb_url: e.target.value })} placeholder="http://192.168.1.164:8085" /></Field>
+              <Field label="qB WebUI 地址"><Input value={cfg.qb_url} onChange={(e) => setCfg({ ...cfg, qb_url: e.target.value })} placeholder="http://192.168.1.10:8085" /></Field>
               <Field label="用户名"><Input value={cfg.qb_username} onChange={(e) => setCfg({ ...cfg, qb_username: e.target.value })} /></Field>
               <Field label="密码"><Input type="password" value={cfg.qb_password} onChange={(e) => setCfg({ ...cfg, qb_password: e.target.value })} /></Field>
               <Field label="监听分类 (Category)"><Input value={cfg.qb_category} onChange={(e) => setCfg({ ...cfg, qb_category: e.target.value })} placeholder="av" /></Field>

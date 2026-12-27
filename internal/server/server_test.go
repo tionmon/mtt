@@ -149,13 +149,13 @@ func TestServerAuthCleanerBridgeAndSanitizedLogExport(t *testing.T) {
 	}
 
 	// 6. Sanitized log export redacts secrets & IP addresses
-	store.AddEventLog("test", "info", "token=mt-secret-token-999 emby=emby-super-secret-xyz ip=192.168.1.164:18080", nil)
+	store.AddEventLog("test", "info", "token=mt-secret-token-999 emby=emby-super-secret-xyz ip=192.168.1.10:18080", nil)
 	expReq := httptest.NewRequest(http.MethodGet, "/api/v1/logs/export", nil)
 	expReq.Header.Set("X-API-Key", setupRes.APIKey)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, expReq)
 	exported := rec.Body.String()
-	if strings.Contains(exported, "mt-secret-token-999") || strings.Contains(exported, "emby-super-secret-xyz") || strings.Contains(exported, "192.168.1.164") {
+	if strings.Contains(exported, "mt-secret-token-999") || strings.Contains(exported, "emby-super-secret-xyz") || strings.Contains(exported, "192.168.1.10") {
 		t.Fatalf("sanitized log export leaked sensitive data:\n%s", exported)
 	}
 	if !strings.Contains(exported, "[REDACTED_SECRET]") || !strings.Contains(exported, "[REDACTED_IP]") {

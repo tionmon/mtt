@@ -1,6 +1,6 @@
 # mtt Plus — Full Edition (Emby Enhanced Gateway + Local Organizer + Wash/Trash + Subtitles + Crop Studio + ffmpeg)
 # Stage 1: Build embedded React WebUI (Full 8-page Plus UI)
-FROM node:22-alpine AS web-builder
+FROM --platform=$BUILDPLATFORM node:22-alpine AS web-builder
 ARG NPM_REGISTRY=https://registry.npmjs.org
 WORKDIR /src/web
 RUN npm install -g pnpm@9 --registry="${NPM_REGISTRY}"
@@ -10,7 +10,9 @@ COPY web/ ./
 RUN pnpm build
 
 # Stage 2: Build static Go single binary (pure Go SQLite, CGO_ENABLED=0)
-FROM golang:1.26-alpine AS go-builder
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS go-builder
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
 ARG GOPROXY=https://proxy.golang.org,direct
 ENV GOPROXY=${GOPROXY}
 WORKDIR /src
@@ -19,7 +21,7 @@ RUN go mod download
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 COPY --from=web-builder /src/internal/server/dist ./internal/server/dist
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/mtt ./cmd/mtt
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/mtt ./cmd/mtt
 
 # Stage 3: Minimal Alpine runtime (includes ffmpeg for HLS trailer download)
 FROM alpine:3.21

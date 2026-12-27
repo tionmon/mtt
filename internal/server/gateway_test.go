@@ -79,7 +79,7 @@ func TestMetaTubeGatewaySearchEnrichAndTranslateCache(t *testing.T) {
 
 	// 1. Search with psoriasis + compact CID (LAN IP RemoteAddr allowed cleanly)
 	req := httptest.NewRequest(http.MethodGet, "/v1/movies/search?q=4k2.me@ssis00001_1_8k&fallback=true", nil)
-	req.RemoteAddr = "192.168.1.164:54321"
+	req.RemoteAddr = "192.168.1.10:54321"
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -96,7 +96,7 @@ func TestMetaTubeGatewaySearchEnrichAndTranslateCache(t *testing.T) {
 	// 2. MovieInfo for JavBus:SSIS-001 (has 0 stills & 0 trailer in MockServer)
 	// Gateway MUST cross-source backfill 3 stills from FANZA AND inject signed dynamic trailer URL!
 	infoReq := httptest.NewRequest(http.MethodGet, "/v1/movies/JavBus/SSIS-001?lazy=true", nil)
-	infoReq.RemoteAddr = "192.168.1.164:54321"
+	infoReq.RemoteAddr = "192.168.1.10:54321"
 	infoRec := httptest.NewRecorder()
 	h.ServeHTTP(infoRec, infoReq)
 	if infoRec.Code != http.StatusOK {

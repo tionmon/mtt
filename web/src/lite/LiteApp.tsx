@@ -778,10 +778,10 @@ function LiteSettingsView({
           <Field label="上游 MetaTube Token">
             <Input type="password" value={rt.metatube_token} onChange={(e) => setRt({ ...rt, metatube_token: e.target.value })} />
           </Field>
-          <Field label="出站网络代理" hint="用于拉取剧照与预告片流，如 socks5://192.168.1.16:7890">
+          <Field label="出站网络代理" hint="用于拉取剧照与预告片流，如 socks5://192.168.1.2:7890">
             <Input value={rt.proxy_url} onChange={(e) => setRt({ ...rt, proxy_url: e.target.value })} />
           </Field>
-          <Field label="对外访问地址 (PublicBaseURL)" hint="写入 Emby 预告片 .strm 的网关地址，如 http://192.168.1.164:9300">
+          <Field label="对外访问地址 (PublicBaseURL)" hint="写入 Emby 预告片 .strm 的网关地址，如 http://192.168.1.10:9300">
             <Input value={rt.public_base_url} onChange={(e) => setRt({ ...rt, public_base_url: e.target.value })} />
           </Field>
         </div>

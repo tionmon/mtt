@@ -23,7 +23,7 @@ func TestStoreWALBackupAndEmptyGuard(t *testing.T) {
 	// Settings default + persistence
 	bs := config.DefaultBootstrap()
 	bs.DataDir = dir
-	bs.MetaTubeURL = "http://192.168.1.164:18080"
+	bs.MetaTubeURL = "http://192.168.1.10:18080"
 	rt, err := s.LoadRuntimeSettings(bs)
 	if err != nil || rt.MetaTubeURL != bs.MetaTubeURL {
 		t.Fatalf("LoadRuntimeSettings unexpected: %+v err=%v", rt, err)
@@ -36,7 +36,7 @@ func TestStoreWALBackupAndEmptyGuard(t *testing.T) {
 	bs2 := config.DefaultBootstrap()
 	bs2.MetaTubeURL = "http://other:8080"
 	rt2, err := s.LoadRuntimeSettings(bs2)
-	if err != nil || rt2.MetaTubeURL != "http://192.168.1.164:18080" || rt2.WorkerCount != 5 {
+	if err != nil || rt2.MetaTubeURL != "http://192.168.1.10:18080" || rt2.WorkerCount != 5 {
 		t.Fatalf("Runtime settings overwritten unexpectedly: %+v", rt2)
 	}
 

@@ -18,7 +18,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    image: ghcr.io/mtt-project/mtt:plus
+    image: ghcr.io/tionmon/mtt:plus
     container_name: mtt-plus
     restart: unless-stopped
     depends_on:
